@@ -172,17 +172,22 @@ class FaceTurnSkillsConfig:
 
     body_pos_tol: float = 0.03
     """Success tolerance (m) of the cube-center displacement from its initial pose.
-    The flip macro sets the cube down with a short drop off the lower jaw (the
-    loaded wrist cannot press it fully onto the table), so the cube realistically
-    drifts ~1 cm per flip (roll arc + landing nudge); the friction material keeps
-    the drift bounded, the tolerance admits it. Rotation vs the initial pose is
+    The flip's roll arc moves the held cube a few cm and the conductor's pre-release
+    seat (`skills_runtime._plan_seat_press`) drags it back over home and presses it
+    onto the table before the jaws open, so the residual is the drag error (~1 cm),
+    not a drop; the tolerance admits that. Rotation vs the initial pose is
     deliberately NOT checked -- flips are required plan actions; stability instead
     means the layers are at rest and the position bound holds."""
 
     body_settle_qvel: float = 0.3
     """Max layer-joint speed (rad/s) for the cube to count as settled at success
-    evaluation (the layers carry the whole articulation's readable velocity state;
-    TODO(review): replace with the root link's twist read on the GPU backend)."""
+    evaluation (the layers carry the whole articulation's readable velocity state)."""
+    body_settle_root_vel: float = 0.05
+    """Max ROOT-link linear speed (m/s) for the cube to count as settled: the
+    layer qvel alone is zero whenever the layers are locked, so a cube released
+    in mid-air (the pre-seat drop) read as settled and success latched MID-FALL,
+    before the landing scatter happened. With the root check, only a cube that
+    actually came to rest on the table succeeds."""
 
     cube_home_x: float = 0.02
     """Bias of the cube home (spawn AND the post-flip drag-home target) toward the
@@ -190,6 +195,14 @@ class FaceTurnSkillsConfig:
     (workspace-mapped on the pod); a centred home leaves ~2 cm of margin that the
     post-flip drift eats -- +2 cm restores a workable envelope while the holder
     (approaching from -x) still reaches the body comfortably."""
+
+    cube_home_x_max: float = 0.033
+    """Clamp (m) of the cube home's world X after the bias. The holder's
+    equator-grasp IK stops solving past x ~ 3.5 cm even with the loose-sweep
+    approach and multi-start IK (pod-mapped over 100 homes: the far edge of the
+    biased spawn box, x in [3.6, 3.9] cm, is unreachable and those episodes
+    deadlock from decision 0), so the spawn is clamped into the reachable
+    region instead. See `probe_holder_reach.py`."""
 
     turn_grasp_mode: str = "proximity"
     """How the rotator's grasp of the active layer is established. "contact": only a
@@ -251,6 +264,8 @@ class FaceTurnSkillsConfig:
             raise ValueError(f"body_pos_tol must be > 0, got {self.body_pos_tol}")
         if self.body_settle_qvel <= 0:
             raise ValueError(f"body_settle_qvel must be > 0, got {self.body_settle_qvel}")
+        if self.body_settle_root_vel <= 0:
+            raise ValueError(f"body_settle_root_vel must be > 0, got {self.body_settle_root_vel}")
 
     @property
     def angle_tol_rad(self) -> float:

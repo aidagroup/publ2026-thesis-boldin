@@ -54,6 +54,16 @@ partner block (`none` / `oracle` / `predicted` / `predicted-direct`), exactly as
 The BC/DAPG fine-tuning flags are rejected in this mode: the primitives provide the motor
 skills, so the skill lines need no BC (design decision 6). The joint-level (Gaussian) branch is
 unchanged.
+
+`--use-bijepa` (discrete envs, `partner_mode=none`) is the real `predicted` mode: a
+`callosum.common.bijepa.BiJEPA` module (encoders/predictors over each role's own block,
+`callosum.experiments.arm.skills_bijepa`) is trained by an auxiliary latent-prediction loss
+whose target is the partner's NEXT-decision observation through the partner's EMA target
+encoder, and every categorical policy input becomes `[own block, z_hat_partner]` (latent_dim,
+default 32). The latent is a no-grad feature of the observation for the PPO update; the
+module has its own Adam, `latent_stats` and a held-out ridge probe are logged (`aux/*`,
+`latent/*`), and the checkpoints carry the module next to the policy files
+(`bijepa_latest.pt` / `bijepa_best.pt`), restored by `--resume` and `--eval-only`.
 """
 
 import dataclasses
@@ -110,6 +120,13 @@ from callosum.experiments.arm.ppo_config import (
 )
 from callosum.experiments.arm.sim_compat import prepare_sim_backend
 from callosum.experiments.arm.skills_agent_obs import SkillsObsBuilder
+from callosum.experiments.arm.skills_bijepa import (
+    SkillsLatentBuilder,
+    aux_update,
+    build_bijepa,
+    load_bijepa_checkpoint,
+    save_bijepa_checkpoint,
+)
 from callosum.experiments.arm.skills_config import FaceTurnSkillsConfig
 
 AGENT_NAMES = ("agent_a", "agent_b")
@@ -132,6 +149,10 @@ def make_envs(cfg: IPPOConfig, num_envs: int, ignore_terminations: bool) -> Mani
     prepare_sim_backend(cfg.sim_backend)
     kwargs = {}
     skills_env = cfg.env_id.startswith(SKILLS_ENV_PREFIX)
+    if skills_env:
+        # Registers FaceTurnSkills-v0 (the trainer module otherwise only pulls the
+        # joint-level env registrations).
+        import callosum.experiments.arm.skills_env  # noqa: F401  (env registration)
     if cfg.control_mode is not None and not skills_env:
         kwargs["control_mode"] = cfg.control_mode
     if cfg.max_episode_steps is not None:
@@ -150,7 +171,17 @@ def make_envs(cfg: IPPOConfig, num_envs: int, ignore_terminations: bool) -> Mani
             skills_kwargs["plan_length"] = cfg.plan_length
         if cfg.max_episode_decisions is not None:
             skills_kwargs["max_episode_decisions"] = int(cfg.max_episode_decisions)
-        skills_only = {"skills_config": FaceTurnSkillsConfig(**skills_kwargs)}
+        skills_config = FaceTurnSkillsConfig(**skills_kwargs)
+        # ManiSkill's TimeLimitWrapper OVERWRITES the env's truncation with its
+        # `elapsed_steps` budget, which the registration pins to the DEFAULT config's
+        # decision count -- a custom max_episode_decisions would be silently ignored.
+        # Keep the wrapper aligned with the actual config (decisions x substeps), unless
+        # the caller pinned an explicit step budget.
+        if cfg.max_episode_steps is None:
+            kwargs["max_episode_steps"] = (
+                skills_config.max_episode_decisions * skills_config.decision_period
+            )
+        skills_only = {"skills_config": skills_config}
     env = gym.make(
         cfg.env_id,
         num_envs=num_envs,
@@ -195,8 +226,14 @@ def _build_agent_obs(
 
 
 def agent_uids_of(envs: ManiSkillVectorEnv) -> tuple[str, str]:
-    """The two agent uids (agent_a first) from the env's dict action space."""
-    uids = tuple(envs.single_action_space.spaces)
+    """The two agent uids (agent_a first) from the env's dict action space.
+
+    Uses the env's (batched) `action_space`, not the vector wrapper's
+    `single_action_space`: the skills envs report the per-arm JOINT box there (their
+    discrete primitive choice is the action), so the single space's leaves would hide
+    the `Discrete` spaces that put the trainer into its categorical mode.
+    """
+    uids = tuple(envs.action_space.spaces)
     if len(uids) != 2:
         raise ValueError(f"IPPO expects a two-agent env, got action space keys {uids}")
     return uids
@@ -230,22 +267,30 @@ def evaluate(
     tracker: NonFiniteTracker | None = None,
     seed: int | None = None,
     discrete: bool = False,
+    bijepa=None,
 ) -> EvalResult:
     """Run `num_steps` deterministic steps in the eval envs; metric means over finished episodes.
 
     An env whose observation or reward goes non-finite is reset (so the policy never sees NaN)
     and excluded from the statistics for the rest of the evaluation. `seed` seeds the reset of
     the eval envs (`None`: continue the envs' own random stream). `discrete` selects the
-    categorical policies' argmax actions (no Box bounds to clamp to).
+    categorical policies' argmax actions (no Box bounds to clamp to). `bijepa` (a
+    `callosum.common.bijepa.BiJEPA` module) switches the inputs to the `predicted`
+    construction `[own, z_hat_partner]`: a fresh `SkillsLatentBuilder` per evaluation, exactly
+    as the training rollout builds them (no ground-truth partner data).
     """
     uids = builder.agent_uids
     tracker = tracker or NonFiniteTracker()
     obs, infos = eval_envs.reset(seed=seed)
+    latent = SkillsLatentBuilder(bijepa) if bijepa is not None else None
+    policy_inputs = _build_agent_obs(builder, obs, infos)
+    if latent is not None:
+        policy_inputs = latent.reset(policy_inputs)
     stats = EpisodeStats()
     diag = DiagStats(eval_envs.num_envs, eval_envs.device)
     dead: torch.Tensor | None = None  # envs dropped from the statistics
     for step in range(num_steps):
-        inputs = _build_agent_obs(builder, obs, infos)
+        inputs = policy_inputs
         if discrete:
             # TODO(cloud verify): Discrete action ids for the vector env step (dtype/device).
             actions = {
@@ -259,7 +304,12 @@ def evaluate(
                     uids, agents, inputs, action_bounds, strict=True
                 )
             }
-        obs, reward, _, _, infos = eval_envs.step(actions)
+        obs, reward, terminations, truncations, infos = eval_envs.step(actions)
+        if latent is not None:
+            done = torch.as_tensor(terminations, device=obs.device).bool()
+            done = done | torch.as_tensor(truncations, device=obs.device).bool()
+            own = _build_agent_obs(builder, obs, infos)
+            policy_inputs = latent.step(own, done)
         guard = guard_step(
             eval_envs,
             obs,
@@ -335,19 +385,59 @@ def _action_info(
     """
     device = envs.device
     uids = agent_uids_of(envs)
-    spaces = [envs.single_action_space[uid] for uid in uids]
+    # The (batched) action space's leaves carry the discrete primitive registries of the
+    # skills envs; the joint-level envs report batched Boxes there, whose leading dim is
+    # the env count -- their per-env shape/bounds come from `single_action_space`.
+    spaces = [envs.action_space[uid] for uid in uids]
     if all(isinstance(space, gym.spaces.Discrete) for space in spaces):
         return uids, [], [int(space.n) for space in spaces], True
-    for space in spaces:
+    single_spaces = [envs.single_action_space[uid] for uid in uids]
+    for space in single_spaces:
         assert isinstance(space, gym.spaces.Box), (
             "only continuous or discrete actions are supported"
         )
     action_bounds = [
         (torch.as_tensor(space.low, device=device), torch.as_tensor(space.high, device=device))
-        for space in spaces
+        for space in single_spaces
     ]
-    action_dims = [int(space.shape[0]) for space in spaces]
+    action_dims = [int(space.shape[0]) for space in single_spaces]
     return uids, action_bounds, action_dims, False
+
+
+def _load_bijepa_weights(cfg: IPPOConfig, bijepa) -> None:
+    """Load the Bi-JEPA state of a `--eval-only --checkpoint` run.
+
+    Two locations, in order: a BC weights checkpoint's `extra["bijepa"]` block (written by
+    `scripts/experiments/arm/train_skills_bc.py --use-bijepa`) or a sibling
+    `bijepa_latest.pt` next to an IPPO run's policy checkpoint. A `--use-bijepa`
+    evaluation without any stored module fails loudly instead of feeding an untrained
+    latent.
+    """
+    payload = load_checkpoint(cfg.checkpoint, map_location="cpu")
+    extra = payload.get("extra") or {}
+    if isinstance(extra, dict) and extra.get("bijepa") is not None:
+        saved = extra.get("bijepa_config") or {}
+        if (
+            int(saved.get("latent_dim", bijepa.cfg.latent_dim)) != bijepa.cfg.latent_dim
+            or int(saved.get("history_len", bijepa.cfg.history_len)) != bijepa.cfg.history_len
+        ):
+            raise ValueError(
+                f"checkpoint's Bi-JEPA (latent {saved.get('latent_dim')}, history "
+                f"{saved.get('history_len')}) differs from this run's "
+                f"({bijepa.cfg.latent_dim}, {bijepa.cfg.history_len})"
+            )
+        bijepa.load_state_dict(extra["bijepa"])
+        print(f"Bi-JEPA weights from {cfg.checkpoint} (BC extra block)")
+        return
+    sibling = Path(cfg.checkpoint).parent / "bijepa_latest.pt"
+    if sibling.is_file():
+        load_bijepa_checkpoint(sibling, bijepa)
+        print(f"Bi-JEPA weights from {sibling}")
+        return
+    raise ValueError(
+        f"checkpoint {cfg.checkpoint} has no Bi-JEPA state (extra block or sibling "
+        "bijepa_latest.pt) for a --use-bijepa evaluation"
+    )
 
 
 def run_eval_only(cfg: IPPOConfig) -> Path:
@@ -368,11 +458,23 @@ def run_eval_only(cfg: IPPOConfig) -> Path:
         num_eval_steps = resolve_episode_length(cfg, env_episode_steps)
         obs, _ = eval_envs.reset(seed=cfg.seed + 1)
         builder = make_obs_builder(eval_envs, obs, cfg, discrete)
+        if cfg.use_bijepa and not discrete:
+            raise ValueError(
+                "--use-bijepa is only supported for the discrete (FaceTurnSkills) envs"
+            )
+        bijepa = None
+        obs_dims = builder.obs_dims
+        if discrete and cfg.use_bijepa:
+            bijepa = build_bijepa(builder.obs_dims, cfg.latent_dim, cfg.bijepa_history_len).to(
+                device
+            )
+            _load_bijepa_weights(cfg, bijepa)
+            obs_dims = SkillsLatentBuilder(bijepa).input_dims
         agent_cls = CategoricalPolicy if discrete else ActorCritic
-        agents = [agent_cls(d, a).to(device) for d, a in zip(builder.obs_dims, action_dims)]
+        agents = [agent_cls(d, a).to(device) for d, a in zip(obs_dims, action_dims)]
         payload = load_checkpoint(cfg.checkpoint, map_location=device)
         check_warm_start_compat(
-            payload, builder.obs_dims, builder.fields, None if discrete else cfg.partner_obs
+            payload, obs_dims, builder.fields, None if discrete else cfg.partner_obs
         )
         if discrete:
             saved_mode = payload.get("config", {}).get("partner_mode")
@@ -406,6 +508,7 @@ def run_eval_only(cfg: IPPOConfig) -> Path:
                 tracker,
                 cfg.seed + 1 + k,
                 discrete=discrete,
+                bijepa=bijepa,
             )
             for key, value in result.metrics.items():
                 sums[key] = sums.get(key, 0.0) + value * result.episodes
@@ -493,8 +596,31 @@ def _train(
     # TODO(review): observations are fed raw, without normalisation (as in the ManiSkill baseline).
     # qvel and the unbounded poses are on different scales; add a running normaliser if learning
     # stalls on the server.
+    if cfg.use_bijepa and not discrete:
+        raise ValueError(
+            "--use-bijepa is only supported for the discrete (FaceTurnSkills) envs; the "
+            "joint-level branch has no partner latent input"
+        )
+    bijepa = None
+    bijepa_optimizer = None
+    latent = None
+    policy_obs_dims = builder.obs_dims
+    if discrete and cfg.use_bijepa:
+        bijepa = build_bijepa(builder.obs_dims, cfg.latent_dim, cfg.bijepa_history_len).to(device)
+        bijepa_optimizer = torch.optim.Adam(
+            bijepa.trainable_parameters(), lr=cfg.learning_rate, eps=1e-5
+        )
+        latent = SkillsLatentBuilder(bijepa)
+        policy_obs_dims = latent.input_dims
+        if resume_payload is not None:
+            bijepa_file = run_dir / "bijepa_latest.pt"
+            if not bijepa_file.is_file():
+                raise FileNotFoundError(
+                    f"cannot resume {run_dir}: {bijepa_file} not found (this is a --use-bijepa run)"
+                )
+            load_bijepa_checkpoint(bijepa_file, bijepa, bijepa_optimizer)
     agent_cls = CategoricalPolicy if discrete else ActorCritic
-    agents = [agent_cls(d, a).to(device) for d, a in zip(builder.obs_dims, action_dims)]
+    agents = [agent_cls(d, a).to(device) for d, a in zip(policy_obs_dims, action_dims)]
     optimizers = [torch.optim.Adam(a.parameters(), lr=cfg.learning_rate, eps=1e-5) for a in agents]
     resumed: TrainingState | None = None
     if resume_payload is not None:
@@ -552,7 +678,7 @@ def _train(
         batch_size=cfg.batch_size,
         minibatch_size=cfg.minibatch_size,
         num_iterations=cfg.num_iterations,
-        obs_dims=builder.obs_dims,
+        obs_dims=policy_obs_dims,
     )
     if resumed is None:
         writer = SummaryWriter(str(run_dir))
@@ -579,9 +705,17 @@ def _train(
         f"episode {env_episode_steps} steps, eval {num_eval_steps} steps x {cfg.num_eval_envs} envs"
     )
     for i, name in enumerate(AGENT_NAMES):
+        extra = "" if bijepa is None else f" + z_hat {cfg.latent_dim}"
         print(
-            f"{name} ({uids[i]}): obs {builder.obs_dims[i]} -> act {action_dims[i]} | "
+            f"{name} ({uids[i]}): obs {policy_obs_dims[i]} -> act {action_dims[i]} | "
             + ", ".join(builder.fields[i])
+            + extra
+        )
+    if bijepa is not None:
+        print(
+            f"Bi-JEPA: latent_dim {cfg.latent_dim} | history_len {cfg.bijepa_history_len} | "
+            f"aux_coef {cfg.aux_coef} | ema_momentum {bijepa.cfg.ema_momentum} | target: "
+            "partner's next-decision observation (EMA encoder)"
         )
     print(f"reward: {cfg.reward_mode} (shared by both agents), gamma {cfg.gamma}")
 
@@ -596,7 +730,7 @@ def _train(
 
     # Rollout storage, per agent where it differs.
     steps, n = cfg.num_steps, cfg.num_envs
-    obs_buf = [torch.zeros((steps, n, d), device=device) for d in builder.obs_dims]
+    obs_buf = [torch.zeros((steps, n, d), device=device) for d in policy_obs_dims]
     act_buf = [
         torch.zeros(
             (steps, n, 1 if discrete else a),
@@ -609,6 +743,23 @@ def _train(
     value_buf = [torch.zeros((steps, n), device=device) for _ in agents]
     rewards = torch.zeros((steps, n), device=device)  # shared by both agents
     dones = torch.zeros((steps, n), device=device)
+    # Bi-JEPA (`predicted`): own-observation windows and next-step own observations per
+    # rollout step, the aux loss's context/target pairs. `valid_next[t]` marks transitions
+    # whose t+1 step is inside the same episode (auto-reset envs start a new one).
+    hist_buf = (
+        [
+            torch.zeros((steps, n, cfg.bijepa_history_len, d), device=device)
+            for d in builder.obs_dims
+        ]
+        if latent is not None
+        else None
+    )
+    own_buf = (
+        [torch.zeros((steps, n, d), device=device) for d in builder.obs_dims]
+        if latent is not None
+        else None
+    )
+    valid_next = torch.zeros((steps, n), device=device) if latent is not None else None
 
     state = {"best_score": None, "last_eval": {}}
     if resumed is not None:
@@ -619,6 +770,7 @@ def _train(
             logger.latest["eval/" + key] = value
 
     tracker = NonFiniteTracker()
+    _last_aux: dict = {"metrics": {}}  # the progress line's aux summary of this iteration
 
     def run_eval(iteration: int, global_step: int) -> None:
         eval_start = time.time()
@@ -630,6 +782,7 @@ def _train(
             num_eval_steps,
             tracker,
             discrete=discrete,
+            bijepa=bijepa,
         )
         metrics, episodes = result.metrics, result.episodes
         logger.log_many(metrics, global_step, prefix="eval/")
@@ -661,7 +814,7 @@ def _train(
             run_dir / name,
             agents,
             cfg,
-            builder.obs_dims,
+            policy_obs_dims,
             list(uids),
             iteration,
             global_step,
@@ -670,12 +823,17 @@ def _train(
             best_score=state["best_score"],
             train_seconds=base_seconds + time.time() - start_time,
         )
+        if bijepa is not None and bijepa_optimizer is not None:
+            save_bijepa_checkpoint(
+                run_dir / f"bijepa_{name}", bijepa, bijepa_optimizer, meta={"iteration": iteration}
+            )
 
     global_step = 0
     base_seconds = 0.0  # wall time of the earlier processes of a resumed run
     first_iteration = 1
     start_time = time.time()
     agent_obs = _build_agent_obs(builder, obs, infos)
+    policy_obs = latent.reset(agent_obs) if latent is not None else agent_obs
     next_done = torch.zeros(n, device=device)
     diag = DiagStats(n, device)  # its per-episode "ever" flags span the iterations
     if resumed is None:
@@ -710,8 +868,11 @@ def _train(
             actions = {}
             with torch.no_grad():
                 for i, agent in enumerate(agents):
-                    obs_buf[i][step] = agent_obs[i]
-                    action, logprob, _, value = agent.get_action_and_value(agent_obs[i])
+                    obs_buf[i][step] = policy_obs[i]
+                    if hist_buf is not None and latent is not None:
+                        hist_buf[i][step] = latent.history[i]
+                        own_buf[i][step] = agent_obs[i]
+                    action, logprob, _, value = agent.get_action_and_value(policy_obs[i])
                     act_buf[i][step] = action.reshape(n, -1)
                     logprob_buf[i][step] = logprob
                     value_buf[i][step] = value.flatten()
@@ -744,6 +905,13 @@ def _train(
             next_done = torch.logical_or(terminations, truncations).float()
             if poisoned is not None:
                 next_done = torch.where(poisoned, torch.ones_like(next_done), next_done)
+            if latent is not None and valid_next is not None:
+                # The t -> t+1 transition feeds the aux loss only when the episode did
+                # not end (poisoned envs were reset, their next obs is a new episode).
+                valid_next[step] = 1.0 - next_done
+                policy_obs = latent.step(agent_obs, next_done)
+            else:
+                policy_obs = agent_obs
             rewards[step] = reward.view(-1) * cfg.reward_scale
             diag.add(infos, None if poisoned is None else ~poisoned)
 
@@ -759,40 +927,53 @@ def _train(
                     done_mask = done_mask & ~poisoned
                 if done_mask.any():
                     with torch.no_grad():
-                        # The oracle partner block must describe the FINAL (pre-reset)
-                        # state of the done episodes. `final_observation` is pre-reset,
-                        # but the top-level step infos of auto-reset envs already carry
-                        # the NEW episode's values -- so the oracle keys are read from
-                        # `final_info` (per-env dicts, pre-reset), never from the
-                        # masked step infos.
-                        final_rows = infos["final_info"][done_mask.detach().cpu().numpy()]
-                        oracle_infos = {
-                            key: torch.as_tensor(
-                                [row[key] for row in final_rows],
-                                dtype=torch.long,
-                                device=infos["final_observation"].device,
+                        if latent is not None:
+                            # `predicted` inputs of the true last observation: roll the
+                            # own-observation windows one more step (not committed -- the
+                            # next rollout step builds its own history) over the FULL
+                            # batch, then slice the done rows. The `none`-mode builder
+                            # reads no info, so no oracle keys are needed here.
+                            final_obs = _build_agent_obs(builder, infos["final_observation"], None)
+                            final_inputs = latent.history_inputs(final_obs)
+                            for i, agent in enumerate(agents):
+                                final_values[i][step, done_mask] = agent.get_value(
+                                    final_inputs[i][done_mask]
+                                ).view(-1)
+                        else:
+                            # The oracle partner block must describe the FINAL (pre-reset)
+                            # state of the done episodes. `final_observation` is pre-reset,
+                            # but the top-level step infos of auto-reset envs already carry
+                            # the NEW episode's values -- so the oracle keys are read from
+                            # `final_info` (per-env dicts, pre-reset), never from the
+                            # masked step infos.
+                            final_rows = infos["final_info"][done_mask.detach().cpu().numpy()]
+                            oracle_infos = {
+                                key: torch.as_tensor(
+                                    [row[key] for row in final_rows],
+                                    dtype=torch.long,
+                                    device=infos["final_observation"].device,
+                                )
+                                for key in (
+                                    _skills_obs.INFO_PRIMITIVE_HOLDER,
+                                    _skills_obs.INFO_PRIMITIVE_ROTATOR,
+                                )
+                            }
+                            final_obs = _build_agent_obs(
+                                builder,
+                                infos["final_observation"][done_mask],
+                                oracle_infos,
                             )
-                            for key in (
-                                _skills_obs.INFO_PRIMITIVE_HOLDER,
-                                _skills_obs.INFO_PRIMITIVE_ROTATOR,
-                            )
-                        }
-                        final_obs = _build_agent_obs(
-                            builder,
-                            infos["final_observation"][done_mask],
-                            oracle_infos,
-                        )
-                        for i, agent in enumerate(agents):
-                            final_values[i][step, done_mask] = agent.get_value(final_obs[i]).view(
-                                -1
-                            )
+                            for i, agent in enumerate(agents):
+                                final_values[i][step, done_mask] = agent.get_value(
+                                    final_obs[i]
+                                ).view(-1)
         rollout_time = time.time() - rollout_start
 
         # --- Advantages and per-agent PPO updates ----------------------------------------
         update_start = time.time()
         for i, agent in enumerate(agents):
             with torch.no_grad():
-                next_value = agent.get_value(agent_obs[i]).reshape(1, -1)
+                next_value = agent.get_value(policy_obs[i]).reshape(1, -1)
                 advantages, returns = compute_gae(
                     rewards,
                     value_buf[i],
@@ -804,7 +985,7 @@ def _train(
                     cfg.gae_lambda,
                 )
             batch = {
-                "obs": obs_buf[i].reshape(-1, builder.obs_dims[i]),
+                "obs": obs_buf[i].reshape(-1, policy_obs_dims[i]),
                 "actions": act_buf[i].reshape(-1, act_buf[i].shape[-1]),
                 "logprobs": logprob_buf[i].reshape(-1),
                 "advantages": advantages.reshape(-1),
@@ -834,6 +1015,32 @@ def _train(
                 )
         update_time = time.time() - update_start
 
+        # --- Bi-JEPA auxiliary update (`predicted`) --------------------------------------
+        if bijepa is not None and bijepa_optimizer is not None and own_buf is not None:
+            # Context: the own-observation windows of decision t; target: the partner's
+            # own observation at decision t+1, same episode only (auto-reset envs).
+            mask = valid_next[: steps - 1].bool()
+            if bool(mask.any()):
+                hist_a = hist_buf[0][: steps - 1][mask]
+                hist_b = hist_buf[1][: steps - 1][mask]
+                next_a = own_buf[0][1:][mask]
+                next_b = own_buf[1][1:][mask]
+                aux_metrics = aux_update(
+                    bijepa,
+                    bijepa_optimizer,
+                    hist_a,
+                    hist_b,
+                    next_a,
+                    next_b,
+                    aux_coef=cfg.aux_coef,
+                    max_grad_norm=cfg.max_grad_norm,
+                )
+                for tag, value in aux_metrics.items():
+                    logger.log(tag, value, global_step)
+                _last_aux["metrics"] = aux_metrics
+            else:
+                print("WARNING: no same-episode transition for the Bi-JEPA aux loss", flush=True)
+
         # --- Logging, evaluation, checkpoints ---------------------------------------------
         sps = (global_step - start_step) / (time.time() - start_time)
         logger.log_many(train_stats.means(), global_step, prefix="train/")
@@ -861,6 +1068,13 @@ def _train(
         )
         if warmup:
             line += " | critic warm-up"
+        if _last_aux["metrics"]:
+            aux_m = _last_aux["metrics"]
+            line += (
+                f" | bijepa mse {aux_m['aux/mse']:.3f} probe_r2 "
+                f"{aux_m.get('aux/probe/latent_r2', float('nan')):.2f} eff_rank "
+                f"{aux_m['latent/effective_rank']:.1f}"
+            )
         if bc_coef > 0 and not warmup:  # the BC loss is idle while the actors are frozen
             bc_losses = [logger.get(f"losses/{name}/bc_loss") for name in AGENT_NAMES]
             line += f" | bc coef {bc_coef:.3f} loss a/b {bc_losses[0]:.4f}/{bc_losses[1]:.4f}"
