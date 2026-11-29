@@ -15,14 +15,14 @@ Two measurements over the FIXED pif-paf plan (`R U R' U'`, 6 executable moves):
    Report top-1 accuracy vs the majority-class chance, plus ANTICIPATION of the partner's
    next flip / turn / release at horizons 1/2/4 decisions (ROC-AUC and 10-bin ECE).
 
-BI-JEPA CAVEAT (read this): the skill-level `predicted` partner block in
-`callosum.experiments.arm.skills_agent_obs` is a ZERO STUB of the contract width -- the real
-Bi-JEPA latent/predictor of `callosum.common.bijepa` is NOT wired into the skill env or the
-IPPO trainer yet (only the joint-level line integrates Bi-JEPA). The harness therefore
-measures the OBSERVABLE partner-information gap (own obs vs oracle info) and the ceiling a
-Bi-JEPA latent could fill; it does NOT evaluate a trained Bi-JEPA predictor. A
-`--partner-modes predicted` run drives a policy whose latent block is all zeros and the
-output says so.
+BI-JEPA NOTE (read this): the real skill-level Bi-JEPA lives OUTSIDE this harness -- the
+IPPO trainer (`callosum.experiments.arm.trainer --use-bijepa`) and the BC pipeline
+(`scripts/experiments/arm/train_skills_bc.py --use-bijepa`) append the predicted partner
+latent to the policy inputs and report their own probe block (next-partner-primitive
+accuracy from the latent vs own obs vs oracle, anticipation AUC, latent MSE/R2). This
+harness still feeds a policy's `predicted` partner block as a ZERO STUB: a
+`--partner-modes predicted` run measures a no-information policy input, not a predictor.
+The `oracle` runs here provide the partner stream the Bi-JEPA numbers are compared against.
 
 Usage (pod, GPU sim; CPU works for 1 env but is ~5-10x slower):
 ```
