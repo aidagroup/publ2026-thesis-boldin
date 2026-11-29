@@ -69,6 +69,13 @@ _HOLDING_OPENING_MIN = 0.1
 on air, and a real clamp reads the grasped width: the holder pinching the full
 cube (~57 mm) settles around 0.77, the rotator pinching the layer rim (~19 mm)
 around 0.16-0.26. Only the (min, max] band counts as a hold."""
+_HANGING_Z = 0.045
+"""Cube-centre height (m, world) above which the cube counts as HANGING in the
+holder's kept grip: it rests at ~0.029 (half the 5.7 cm cube on the table) and
+the flip macro leaves it at the ~0.064 stall height. A hanging cube is seated
+(`lower`, see `skills_runtime._plan_seat_press`) before the final release:
+releasing it in the air drops it 3-4 cm and scatters it past the success
+tolerance."""
 
 
 def _to_float(value) -> float:
@@ -183,6 +190,10 @@ class SkillsConductor:
         flips, _ = orientation.flips_to_bring_up(face)
         return flips[0] if flips else None
 
+    def _cube_hanging(self, fields: dict) -> bool:
+        """Whether the cube centre reads above the rest height (see `_HANGING_Z`)."""
+        return float(fields["cube_position"][2]) > _HANGING_Z
+
     # --- the holder ----------------------------------------------------------------------
 
     def _holder_act(self, fields: dict, info: dict) -> int:
@@ -192,7 +203,16 @@ class SkillsConductor:
         if state.phase == "done":
             return ids["wait"]
         if self._move_face(fields) is None:
-            # Plan finished: let go and stand by (success terminates the episode).
+            # Plan finished: seat a still-hanging cube first (a dropped release
+            # scatters it past the success tolerance; the seat leg needs its own
+            # progress-watched phase -- a sequence step is held only 2 decisions),
+            # then let go and stand by (success terminates the episode).
+            if state.phase not in ("seating", "seq", "done") and self._cube_hanging(fields):
+                return self._enter(state, "seating", ids["lower"])
+            if state.phase == "seating":
+                if self._timed_out(state) or state.done_settle >= self.settle_decisions:
+                    return self._sequence(state, [ids["release"], ids["retreat"]], then="done")
+                return ids["lower"]
             return self._sequence(state, [ids["release"], ids["retreat"]], then="done")
         needed = self._needed_flip(fields)
         phase = state.phase

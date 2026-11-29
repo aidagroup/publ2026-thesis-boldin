@@ -76,15 +76,17 @@ LAVAPIPE_ICD = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
 REDUCED_SCENE = "callosum/experiments/cube_wrench/assets/cube_wrench.xml"
 """The reduced MJCF after the experiment-folder refactor (`render_utils.SCENE_XML` is stale)."""
 
-DEFAULT_ARM_EYE = (0.20, -0.20, 0.155)
-"""Close-up camera eye of the arm half (m): the cube fills ~1/3 of the frame width and both
-SO-ARM101 end effectors stay in frame (picked from a framing probe)."""
+DEFAULT_ARM_EYE = (0.26, -0.29, 0.19)
+"""Pulled-back camera eye of the arm half (m): the whole six-face cube AND both SO-ARM101
+bases (holder at `(0, -0.32)`, rotator at `(0.24, 0)`, see `callosum.experiments.arm.layout`)
+stay in frame, so the cube reads as a Rubik's cube instead of a close-up "strange model"
+(the framing of `render_sexy_move_skills.DEFAULT_EYE`)."""
 
-DEFAULT_ARM_TARGET = (0.0, 0.0, 0.028)
-"""Close-up camera target (m): the cube centre."""
+DEFAULT_ARM_TARGET = (0.0, -0.02, 0.04)
+"""Pulled-back camera target (m): just below the cube centre, tilted toward both arms."""
 
-DEFAULT_ARM_FOV = 0.85
-"""Close-up camera vertical fov (rad)."""
+DEFAULT_ARM_FOV = 0.75
+"""Pulled-back camera vertical fov (rad)."""
 
 REDUCED_CAM_DISTANCE = 0.125
 """Reduced-half camera distance (m): closer than `render_utils.CAM_DISTANCE` so the layer and
@@ -194,6 +196,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--arm-fov", type=float, default=DEFAULT_ARM_FOV, help="Arm camera fov.")
     parser.add_argument(
+        "--inactive-slab-mode",
+        choices=("color", "transparent", "hide"),
+        default="color",
+        help=(
+            "How the five inactive cube slabs are drawn on the arm half: 'color' keeps all "
+            "six faces in their real cube colours (default, a readable Rubik's cube), "
+            "'transparent' dims the inactive ones to alpha 0.35, 'hide' is the old "
+            "core-plus-active-layer look."
+        ),
+    )
+    parser.add_argument(
         "--slowmo",
         type=int,
         default=6,
@@ -202,8 +215,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--arm-crop",
         type=float,
-        default=0.85,
-        help="Central crop of the arm half before upscaling (close-up cheat, 1.0 = off).",
+        default=1.0,
+        help=(
+            "Central crop of the arm half before upscaling (1.0 = off, the default now that "
+            "the camera is pulled back to frame the whole cube)."
+        ),
     )
     parser.add_argument(
         "--no-interpolate",
@@ -398,14 +414,14 @@ def build_arm_env(args: argparse.Namespace, *, with_camera: bool):
             return builder.build_kinematic(name=name)
 
         class _BridgeDemoEnv(FaceTurnSkills):
-            """`FaceTurnSkills-v0` + close-up camera + render-only orientation markers.
+            """`FaceTurnSkills-v0` + pulled-back camera + render-only orientation markers.
 
-            The multi-face cube's six full-face slabs overlap, so a raw render reads as a
-            pile of coloured blocks. This demo-env subclass (RENDER ONLY, physics untouched)
-            hides the five slabs that are not the plan's active layer and adds two kinematic
-            markers: a cyan bar ON the active layer (it turns with it) and a dark bar on the
-            core (the static reference). A 90 deg turn then reads as the cyan bar swinging a
-            quarter turn against the dark one.
+            All six full-face slabs stay visible in their real face colours (RENDER ONLY,
+            physics untouched), so the cube reads as a Rubik's cube; the two kinematic
+            markers keep the 90 deg turn readable: a cyan bar ON the active layer (it turns
+            with it) and a dark bar on the core (the static reference). A 90 deg turn reads
+            as the cyan bar swinging a quarter turn against the dark one. Render-artifact
+            fallbacks: `--inactive-slab-mode transparent|hide`.
             """
 
             @property
@@ -439,13 +455,29 @@ def build_arm_env(args: argparse.Namespace, *, with_camera: bool):
                     (1.0, 0.85, 0.05, 1.0),
                 )
                 self.table_marker.set_pose(sapien.Pose([0.0, 0.055, 0.001], [1.0, 0.0, 0.0, 0.0]))
+                if args.inactive_slab_mode == "color":
+                    return
+                from callosum.experiments.arm.skills_cube import FACE_COLORS
+
                 for link_name, link in self.cube.links_map.items():
                     if not link_name.startswith("layer_") or link_name == f"layer_{active_face}":
                         continue
                     body = link._objs[0].entity.find_component_by_type(
                         sapien.render.RenderBodyComponent
                     )
-                    if body is not None:
+                    if body is None:
+                        continue
+                    if args.inactive_slab_mode == "hide":
+                        body.visibility = 0.0
+                        continue
+                    color = FACE_COLORS[link_name.removeprefix("layer_")]
+                    slab_material = sapien.render.RenderMaterial(
+                        base_color=[color[0], color[1], color[2], 0.35]
+                    )
+                    try:
+                        for shape in body.render_shapes:
+                            shape.material = slab_material
+                    except Exception:  # noqa: BLE001 - fall back to hiding this slab
                         body.visibility = 0.0
 
         env_id = "FaceTurnSkillsBridgeDemo-v0"

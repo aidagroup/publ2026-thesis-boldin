@@ -121,6 +121,21 @@ class IPPOConfig:
     target_kl: float | None = 0.1
     reward_scale: float = 1.0
 
+    # --- Bi-JEPA (skill-level `predicted` mode, callosum.experiments.arm.skills_bijepa) ------
+    use_bijepa: bool = False
+    """Train a Bi-JEPA module and append the predicted partner latent `z_hat` to each
+    agent's policy input (the real `predicted` mode). Only supported for the discrete
+    (FaceTurnSkills) envs, and only with `partner_mode="none"`: the env stays
+    unprivileged and the latent is the policy's only partner information. The module is
+    trained by an auxiliary latent-prediction loss (EMA target on the partner's NEXT
+    decision observation) with its own Adam; see `callosum.experiments.arm.skills_bijepa`."""
+    latent_dim: int = 32
+    """Width of the predicted partner latent appended under `use_bijepa`."""
+    bijepa_history_len: int = 4
+    """Own-observation decisions per Bi-JEPA predictor window (`use_bijepa` only)."""
+    aux_coef: float = 1.0
+    """Weight of the Bi-JEPA auxiliary loss (`use_bijepa` only)."""
+
     # --- Fine-tuning from demonstrations (see callosum.experiments.arm.bc) ----------------------------
     critic_warmup_iters: int = 0
     """For the first this many iterations only the critics are updated and the actors stay frozen.
@@ -150,6 +165,18 @@ class IPPOConfig:
     def __post_init__(self) -> None:
         validate_partner_obs(self.partner_obs)
         validate_partner_visibility(self.partner_mode)
+        if self.use_bijepa:
+            if self.partner_mode != "none":
+                raise ValueError(
+                    "--use-bijepa needs partner_mode 'none' (the env stays unprivileged; "
+                    f"the latent is the only partner input), got {self.partner_mode!r}"
+                )
+            if self.latent_dim < 1:
+                raise ValueError(f"latent_dim must be >= 1, got {self.latent_dim}")
+            if self.bijepa_history_len < 1:
+                raise ValueError(f"bijepa_history_len must be >= 1, got {self.bijepa_history_len}")
+            if self.aux_coef < 0:
+                raise ValueError(f"aux_coef must be >= 0, got {self.aux_coef}")
         if self.sim_backend not in SIM_BACKENDS:
             raise ValueError(f"sim_backend must be one of {SIM_BACKENDS}, got {self.sim_backend!r}")
         for name in ("num_envs", "num_steps", "num_eval_envs", "eval_freq", "checkpoint_freq"):

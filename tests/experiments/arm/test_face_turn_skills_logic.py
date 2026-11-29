@@ -22,10 +22,12 @@ from callosum.experiments.arm.skills_config import FaceTurnSkillsConfig, SkillsR
 from callosum.experiments.arm.skills_obs import own_block_size, own_block_slices
 from callosum.experiments.arm.skills_plans import FACES, CubeOrientation, Flip, PlanMove
 from callosum.experiments.arm.skills_runtime import (
+    DRAG_OVERSHOOT_CLAMP,
     DecisionFacts,
     RuntimeView,
     SkillsRuntime,
     apply_decision,
+    drag_overshoot,
     orientation_from_quat,
     own_block_key_layout,
     turn_target_rad,
@@ -276,6 +278,18 @@ def test_flip_macro_holds_the_cube_through_the_flip() -> None:
         ]
 
 
+def test_holder_lower_is_the_two_leg_seat() -> None:
+    """`lower` seats the held cube at home: un-roll the wrist to a horizontal
+    clamp by the DOWN-sweeping sign first, then the live-relative press-and-drag
+    (see `skills_runtime` seat legs)."""
+    from callosum.experiments.arm.skills_runtime import Sequence
+
+    runtime = SkillsRuntime(1)
+    macro = runtime._holder_primitive("lower")
+    assert isinstance(macro, Sequence)
+    assert [child.name for child in macro.children] == ["seat unroll", "seat descend"]
+
+
 # --- useless-action classifier ---------------------------------------------------------------
 
 
@@ -333,6 +347,29 @@ def test_rotator_useless_rules() -> None:
     assert useless_actions(Role.ROTATOR, [grasp], both)  # re-grasping what is held
     for name in ("wait", "approach_face", "retreat"):
         assert not useless_actions(Role.ROTATOR, [ROTATOR_ID[name]], _facts())
+
+
+# --- flip-home drag compensation -------------------------------------------------------------
+
+
+def test_drag_overshoot_points_home_and_clamps() -> None:
+    # A cube 5 cm off home overshoots the TCP goal by the clamped 3 cm toward home.
+    out = drag_overshoot(np.array([[0.10, 0.02]]), np.array([[0.05, 0.02]]))
+    assert np.allclose(out, [[DRAG_OVERSHOOT_CLAMP, 0.0]])
+    # A small error passes through unclamped (1 cm), pointing from cube to home.
+    out = drag_overshoot(np.array([[0.0, 0.0]]), np.array([[0.01, 0.0]]))
+    assert np.allclose(out, [[-0.01, 0.0]])
+    # No error: no overshoot.
+    assert np.allclose(drag_overshoot(np.array([[1.0, 1.0]]), np.array([[1.0, 1.0]])), 0.0)
+
+
+def test_drag_overshoot_single_row_and_batch() -> None:
+    single = drag_overshoot(np.array([0.0, 0.0]), np.array([-0.02, 0.0]))
+    assert single.shape == (2,)
+    assert np.allclose(single, [0.02, 0.0])
+    batch = drag_overshoot(np.zeros((3, 2)), np.array([[-0.02, 0.0], [0.0, 0.04], [0.0, 0.0]]))
+    assert batch.shape == (3, 2)
+    assert np.allclose(batch, [[0.02, 0.0], [0.0, -0.03], [0.0, 0.0]])
 
 
 # --- layer targets and orientation ------------------------------------------------------------
@@ -491,9 +528,37 @@ def test_conductor_holder_keeps_the_grip_after_the_flip() -> None:
     flipped = _obs(Role.HOLDER, face="F", quat=quat_f_up, progress=1.0)
     assert conductor.act("holder", flipped, info) == HOLDER_ID["wait"]
     assert conductor.act("holder", flipped, info) == HOLDER_ID["wait"]
-    # Plan finished: let go -- the cube drops the short distance to the table.
+    # Plan finished with the cube still hanging at the stall height (z 0.046):
+    # the holder seats it first instead of dropping it.
     finished = _obs(Role.HOLDER, face=None, quat=quat_f_up, progress=1.0)
+    assert conductor.act("holder", finished, info) == HOLDER_ID["lower"]
+    # The seat leg settled: let go and stand by (success terminates the episode).
     assert conductor.act("holder", finished, info) == HOLDER_ID["release"]
+
+
+def test_conductor_holder_releases_a_seated_cube_directly() -> None:
+    """A cube already at its resting height (a flip-less plan) skips the seat leg."""
+    conductor = SkillsConductor(settle_decisions=1)
+    done = _obs(Role.HOLDER, face="U", quat=(0.0, 0.0, 0.0, 1.0), progress=1.0, cube_z=0.03)
+    info = _info()
+    for expected in (HOLDER_ID["approach_body"], HOLDER_ID["grasp"], HOLDER_ID["wait"]):
+        assert conductor.act("holder", done, info) == expected
+    finished = _obs(Role.HOLDER, face=None, quat=(0.0, 0.0, 0.0, 1.0), progress=1.0, cube_z=0.03)
+    assert conductor.act("holder", finished, info) == HOLDER_ID["release"]
+    assert conductor.act("holder", finished, info) == HOLDER_ID["release"]
+
+
+def test_conductor_holder_seating_escapes_on_timeout() -> None:
+    """A seat leg that never settles (stalled IK path, no progress) must not wedge
+    the holder: the state timeout falls through to release and retreat."""
+    conductor = SkillsConductor(settle_decisions=1)
+    hanging = _obs(Role.HOLDER, face=None, quat=(0.0, 0.0, 0.0, 1.0), progress=0.0, cube_z=0.064)
+    info = _info()
+    assert conductor.act("holder", hanging, info) == HOLDER_ID["lower"]
+    for _ in range(30):
+        assert conductor.act("holder", hanging, info) == HOLDER_ID["lower"]  # stalled
+    # The state timeout (_STATE_TIMEOUT) falls through to the release sequence.
+    assert conductor.act("holder", hanging, info) == HOLDER_ID["release"]
 
 
 def test_conductor_holder_redoes_a_failed_grasp() -> None:

@@ -84,6 +84,22 @@ HOLDER_LIFT = 0.01  # ... and this far above the grasp pose (jaws open)
 ROTATOR_LIFT = 0.04  # rotator pre-grasp: this far straight above the grasp pose
 FLIP_LIFT = 0.06  # how high the holder lifts the cube before flipping it
 LIFT_HEIGHT = 0.04  # the `lift` primitive's rise (a preparation hold, not a flip)
+DRAG_OVERSHOOT_CLAMP = 0.03
+"""Max TCP overshoot (m) past the home XY while dragging a gripped cube: the cube
+LAGS the TCP by the jaw/slab compliance (~1-2 cm), so the drag goal is set past home
+by the live cube error (clamped here); a roughly constant lag ratio then lands the
+cube near home instead of short of it (the raw home goal left 1.5-2 cm residual)."""
+SEAT_PRESS = 0.01
+"""How far (m) the seat leg presses the cube BELOW its resting height: guarantees
+table contact (the descent stalls on it) so the final release is a let-go, not a
+drop; a hanging release from the ~4 cm stall height scattered the cube 2-3 cm."""
+SEAT_SPEED = 0.5
+"""Speed scale of the seat/home drag legs: a quasi-static drag keeps the cube
+tracking the TCP (at full speed the lag grows and the post-drag swing doubles)."""
+_CUBE_RIDES_PAD_Z = 0.015
+"""The holder's released cube counts as riding the lower pad when its centre sits
+this far BELOW the TCP (a normal equator grasp puts it ~0.5 cm above; the
+post-flip vertical-jaw release leaves it ~2.4 cm below, wedged on the pad)."""
 IK_POSITION_TOL = 3e-3  # m
 IK_ANGLE_TOL = np.deg2rad(8)
 _DELTA_LIMIT = 0.05
@@ -152,6 +168,25 @@ def turn_target_rad(current_rad: float, quarter_turns: int) -> float:
     while target > math.pi + 1e-9:
         target -= math.pi
     return target
+
+
+def drag_overshoot(
+    home_xy: np.ndarray, cube_xy: np.ndarray, clamp: float = DRAG_OVERSHOOT_CLAMP
+) -> np.ndarray:
+    """TCP overshoot past home XY so a lagging, gripped cube lands near it (pure).
+
+    `home_xy`/`cube_xy` are `(n, 2)` (or single `(2,)`) horizontal positions. While
+    the holder drags the cube with the grip kept, the cube trails the TCP by the
+    jaw compliance, so planning the TCP exactly at home leaves the cube short by
+    its current error. The overshoot is that live error, clamped: the goal TCP goes
+    PAST home, and the cube -- lagging by roughly the same ratio -- ends near home.
+    """
+    home = np.atleast_2d(np.asarray(home_xy, dtype=float))
+    cube = np.atleast_2d(np.asarray(cube_xy, dtype=float))
+    delta = home - cube
+    norm = np.linalg.norm(delta, axis=1, keepdims=True)
+    overshoot = delta * np.minimum(1.0, clamp / np.maximum(norm, 1e-9))
+    return overshoot if np.ndim(np.asarray(home_xy)) >= 2 else overshoot[0]
 
 
 def sapien_quat_to_xyzw(quat):
@@ -309,19 +344,43 @@ class RuntimeView:
 
 
 class Hold(Primitive):
-    """`wait`: command the arm's current joint positions forever, keep the last grip.
+    """`wait`: hold the joint pose SNAPSHOTTED when the wait began, keep the last grip.
+
+    The snapshot (not the re-read measured pose) is what makes the wait STIFF: the
+    old behaviour re-commanded the measured qpos every substep, i.e. a zero
+    correction -- a free arm. The rotator's approach sweep then levered the
+    "holding" arm (and the cube it gripped) 10-20 cm up and across the workspace
+    before the turn. The pose is captured from the COMMANDED targets at start (an
+    interrupted motion finishes and parks there) or lazily on the first step after
+    a fallback-to-wait (the fallbacks snapshot the measured pose into `cmd.q`
+    first), so nothing jumps.
 
     The grip command deliberately passes through unchanged: waiting with closed jaws
     keeps holding, waiting with open jaws stays open -- `wait` never opens a grasp."""
 
+    def __init__(self, n: int, name: str) -> None:
+        super().__init__(n, name)
+        self.pose = np.zeros((n, NUM_ARM_JOINTS))
+        self.armed = np.zeros(n, dtype=bool)
+
     def start(self, ctx: Context, arm: int, envs: np.ndarray) -> np.ndarray:
         self.steps[envs] = 0
         self.reason[envs] = -1
+        self.pose[envs] = ctx.cmd.q[arm][envs]
+        self.armed[envs] = True
+        ctx.cmd.bias[arm][envs] = 0.0
         return np.ones(len(envs), dtype=bool)
 
     def step(self, ctx: Context, arm: int, envs: np.ndarray) -> np.ndarray:
         self.steps[envs] += 1
-        ctx.cmd.hold(arm, envs, ctx.obs.qpos[arm])
+        fresh = envs[~self.armed[envs]]
+        if len(fresh):
+            # A fallback-to-wait without start(): capture the (already snapshotted)
+            # commanded pose once, then hold it.
+            self.pose[fresh] = ctx.cmd.q[arm][fresh]
+            self.armed[fresh] = True
+            ctx.cmd.bias[arm][fresh] = 0.0
+        ctx.cmd.q[arm][envs] = self.pose[envs]
         return np.zeros(len(envs), dtype=bool)
 
 
@@ -398,6 +457,8 @@ class SkillsRuntime:
         self.delay_until = np.zeros((2, n), dtype=int)
         self._primitives: dict[tuple[int, int], Primitive] = {}
         self._slip_at = np.full((2, n), -1, dtype=int)
+        self._completed = np.zeros((2, n), dtype=bool)
+        self._roll_delta = np.zeros(n)  # signed wrist-roll change of the last flip
         self._model = None
         self._view: RuntimeView | None = None
 
@@ -445,9 +506,15 @@ class SkillsRuntime:
         self.cmd.grip[0][envs] = GRIPPER_OPEN
         self.cmd.grip[1][envs] = GRIPPER_OPEN
         self._slip_at[:, envs] = -1
+        self._roll_delta[envs] = 0.0
+        self._completed[:, envs] = False
         for primitive in self._primitives.values():
             primitive.steps[envs] = 0
             primitive.reason[envs] = -1
+            if isinstance(primitive, Hold):
+                # Re-arm the lazy pose capture: the reset already snapshotted the
+                # measured pose into `cmd.q`, so the first step parks there.
+                primitive.armed[envs] = False
 
     # --- decisions -----------------------------------------------------------------------
 
@@ -472,6 +539,7 @@ class SkillsRuntime:
                 primitive = self._build_primitive(arm, int(primitive_id))
                 self._primitives[key] = primitive
             ok = np.asarray(primitive.start(self.ctx, arm, envs), dtype=bool)
+            self._completed[arm][envs[ok]] = False
             if not ok.all():
                 # The primitive could not start (e.g. IK failure): those envs hold and
                 # fall back to `wait`; the policy sees no progress and may re-choose.
@@ -530,9 +598,13 @@ class SkillsRuntime:
                     continue
                 done = np.asarray(primitive.step(self.ctx, arm, envs), dtype=bool)
                 if done.any():
-                    # Completed but still selected: hold the end pose (the choice
-                    # persists until the policy changes it).
-                    self.cmd.hold(arm, envs[done], view.qpos[arm])
+                    # Completed but still selected: snapshot the end pose ONCE (the
+                    # choice persists until the policy changes it) -- re-commanding
+                    # the measured pose every substep is a free arm (see `Hold`).
+                    fresh_done = envs[done & ~self._completed[arm][envs]]
+                    if len(fresh_done):
+                        self.cmd.hold(arm, fresh_done, view.qpos[arm])
+                        self._completed[arm][fresh_done] = True
             waiting = np.flatnonzero((self.selection[arm] == 0) & due)
             if len(waiting):
                 hold = self._primitives.get((arm, 0))
@@ -652,14 +724,41 @@ class SkillsRuntime:
                 settle=SETTLE_STEPS,
             )
         if name == "lower":
+            # Two legs (see `_plan_seat_unroll`/`_plan_seat_descend`): un-roll the
+            # wrist by the DOWN-SWEEPING sign first (restoring the horizontal,
+            # XY-dragging equator clamp), THEN the live-relative descent that
+            # presses the cube onto the table and drags it home.
+            return Sequence(
+                n,
+                name,
+                [
+                    lambda: TrackPath(
+                        n,
+                        "seat unroll",
+                        lambda envs: self._plan_seat_unroll(envs),
+                        settle=SETTLE_STEPS,
+                        speed_scale=SEAT_SPEED,
+                    ),
+                    lambda: TrackPath(
+                        n,
+                        "seat descend",
+                        lambda envs: self._plan_seat_descend(envs),
+                        settle=SETTLE_STEPS,
+                        speed_scale=SEAT_SPEED,
+                    ),
+                ],
+            )
+        if name == "retreat":
+            # Slow: after the final release the cube falls past the pads, and a
+            # full-speed pad slide-through carries/flings it several cm (measured
+            # 5-9 cm); quasi-static, the cube settles where it landed.
             return TrackPath(
                 n,
                 name,
-                lambda envs: self._plan_vertical(0, envs, -LIFT_HEIGHT),
+                lambda envs: self._plan_retreat(0, envs),
                 settle=SETTLE_STEPS,
+                speed_scale=SEAT_SPEED,
             )
-        if name == "retreat":
-            return TrackPath(n, name, lambda envs: self._plan_retreat(0, envs), settle=SETTLE_STEPS)
         if name in ("flip90", "flip180"):
             quarter = 1 if name == "flip90" else 2
             # Hold the cube THROUGH the flip: the loaded wrist-pitch cannot press
@@ -667,8 +766,10 @@ class SkillsRuntime:
             # joint sags into its limit), so the lower leg ends with the cube
             # gripped at the stall height and the holder KEEPS the grip -- the
             # rotator turns the layer of the hanging cube (a higher rim is
-            # easier to reach), and the cube only meets the table at the final
-            # release, once, with a flat bottom and no spin. The final `flip home`
+            # easier to reach). The cube is seated on the table only AFTER the
+            # turn, by the conductor's pre-release `lower` (see `_plan_seat_press`
+            # -- releasing the hanging cube dropped it 3-4 cm and scattered it
+            # past the success tolerance). The final `flip home`
             # leg drags the hanging cube back over its home XY: the flip's roll
             # arc leaves it 2-3 cm off centre, outside the rotator's
             # vertical-finger reach. (The previous
@@ -702,6 +803,7 @@ class SkillsRuntime:
                         "flip home",
                         lambda envs: self._plan_flip_home(envs),
                         settle=SETTLE_STEPS,
+                        speed_scale=SEAT_SPEED,
                     ),
                 ],
             )
@@ -763,6 +865,10 @@ class SkillsRuntime:
         (0.0, 0.0, -0.7, 0.0, 0.0),
         (0.0, 0.4, 0.3, 0.0, 0.0),
         (0.0, -0.4, -0.3, 0.0, 0.0),
+        (0.0, 0.0, 0.0, 0.5, 0.0),
+        (0.0, 0.0, 0.0, -0.5, 0.0),
+        (0.3, 0.0, 0.0, 0.0, 0.0),
+        (-0.3, 0.0, 0.0, 0.0, 0.0),
         (0.0, 0.0, 0.0, 0.0, 0.8),
         (0.0, 0.0, 0.0, 0.0, -0.8),
     )
@@ -924,7 +1030,14 @@ class SkillsRuntime:
         if arm == 0:
             tcp, finger, open_axis = self._holder_grasp_pose(envs)
             backoff = tcp - HOLDER_BACKOFF * finger + HOLDER_LIFT * _UP
-            pre, ok_pre = self._plan_path_world(arm, envs, backoff, finger, open_axis)
+            # LOOSE angle tolerance on the sweep (like the rotator's hover leg):
+            # the flip-axis-aimed, depressed backoff pose is angle-infeasible
+            # around the workspace rim (the approach then parks, the grasp closes
+            # on air and the episode deadlocks), while the GRASP pose itself
+            # still solves -- the orientation only has to be right at the cube.
+            pre, ok_pre = self._plan_path_world(
+                arm, envs, backoff, finger, open_axis, angle_tol=0.5
+            )
         else:
             tcp, finger, open_axis = self._rotator_grasp_pose(envs)
             # HOVER above the rim, then a pure vertical drop: a strict-tolerance
@@ -957,25 +1070,99 @@ class SkillsRuntime:
         The flip's roll arc leaves the held cube 2-3 cm off centre, and at the arm's height
         the rotator's vertical-finger reach is centred on the episode home, so the cube is
         slid back while the grip is kept (Z stays live, so nothing is lifted or dropped).
+        The drag goal OVERSHOOTS home by the live cube error (`drag_overshoot`): the cube
+        lags the TCP by the jaw compliance, and the raw home goal left it 1.5-2 cm short.
         """
         view = self._require_view()
         q = self.cmd.q[0][envs]
         tcp, finger, open_axis = self._tool_world(0, q, envs)
         if view.cube_home is None:
             return self._plan_vertical(0, envs, 0.0)
-        goal = np.concatenate([view.cube_home[envs][:, :2], tcp[:, 2:3]], axis=1)
+        goal = np.concatenate(
+            [
+                view.cube_home[envs][:, :2]
+                + drag_overshoot(view.cube_home[envs][:, :2], view.cube_pos[envs][:, :2]),
+                tcp[:, 2:3],
+            ],
+            axis=1,
+        )
         return self._plan_path_world(0, envs, goal, finger, open_axis)
+
+    def _plan_seat_unroll(self, envs: np.ndarray):
+        """Seat leg 1: RETRACE the last flip's wrist roll (joint space, no IK).
+
+        The flip leaves the wrist rolled by the flip's roll leg, and the clamped
+        cube came UP along that roll's arc (it orbits the wrist roll axis by its
+        ~2 cm radius). Un-rolling towards an arbitrarily re-derived "approach"
+        orientation picks either arc sign and the wrong one carries the cube UP by
+        the full orbit chord and wedges it high between the pads (measured: cubes
+        pinched at 10-13 cm, where the release cannot open past them). Retracing
+        the recorded roll delta instead sweeps the cube back DOWN along the very
+        arc it rose on -- it typically presses onto the table mid-roll, the wrist
+        stalls there, and the descend leg finishes seating with the horizontal
+        clamp. Joint-space single waypoint, exactly like the flip's roll leg.
+        """
+        q = self.cmd.q[0][envs].copy()
+        q[:, -1] -= self._roll_delta[envs]
+        return q[:, None, :], np.ones(len(envs), dtype=bool)
+
+    def _plan_seat_descend(self, envs: np.ndarray):
+        """Seat leg 2: the live-relative press-and-drag with the horizontal clamp.
+
+        The orientation is whatever leg 1 reached (horizontal pads straddle the
+        cube's equator, so the descent both presses it onto the table and DRAGS it
+        -- a vertical-jaw drag has no horizontal grip and the cube just slides off
+        the pad). The Z goal is LIVE-RELATIVE: the TCP descends by exactly the
+        cube's live height error plus `SEAT_PRESS`, so the commanded press matches
+        however far the cube hangs from the TCP; the XY goal is home plus the
+        `drag_overshoot` (the leg doubles as the final drag-home). Whatever height
+        the loaded descent stalls at, the release then lets a nearly-seated cube
+        drop the last bit quasi-statically.
+        """
+        view = self._require_view()
+        if view.cube_home is None:
+            return self._plan_vertical(0, envs, -LIFT_HEIGHT)
+        q = self.cmd.q[0][envs]
+        tcp, finger, open_axis = self._tool_world(0, q, envs)
+        home = view.cube_home[envs]
+        cube = view.cube_pos[envs]
+        goal = tcp.copy()
+        goal[:, :2] = home[:, :2] + drag_overshoot(home[:, :2], cube[:, :2])
+        goal[:, 2] = tcp[:, 2] + (home[:, 2] - cube[:, 2]) - SEAT_PRESS
+        paths, ok = self._plan_path_world(0, envs, goal, finger, open_axis)
+        if not ok.all():
+            vpaths, vok = self._plan_vertical(0, envs, -LIFT_HEIGHT)
+            paths = np.where(ok[:, None, None], paths, vpaths)
+            ok = ok | vok
+        return paths, ok
 
     def _plan_retreat(self, arm: int, envs: np.ndarray):
         """`retreat`: back along the approach and up (holder), or up-and-away
         (rotator -- lateral like its approach backoff: straight-up poses above
-        the rim are pitch-infeasible for it)."""
+        the rim are pitch-infeasible for it).
+
+        The holder's post-flip case is special: the wrist stays rolled, so the
+        jaws open vertically and the RELEASED cube rides the lower pad. The
+        generic up-and-back retreat (unrolling to the approach orientation while
+        lifting) levers that pad up through the cube and flings it centimetres
+        aside. When the cube rides the pad (its centre well below the TCP), the
+        retreat instead slides the pad straight back at constant height with the
+        orientation unchanged: the cube settles down where it stands.
+        """
         q = self.cmd.q[arm][envs]
         tcp, finger, open_axis = self._tool_world(arm, q, envs)
         if arm == 0:
-            _, grasp_finger, finger_dir, open_axis = self._holder_directions(envs)
+            view = self._require_view()
+            _, grasp_finger, finger_dir, grasp_open = self._holder_directions(envs)
             goal = tcp - HOLDER_BACKOFF * finger_dir + HOLDER_LIFT * _UP
-            return self._plan_path_world(arm, envs, goal, grasp_finger, open_axis)
+            finger_goal = np.broadcast_to(grasp_finger, goal.shape).copy()
+            open_goal = np.broadcast_to(grasp_open, goal.shape).copy()
+            rides = (view.cube_pos[envs][:, 2] - tcp[:, 2]) > _CUBE_RIDES_PAD_Z
+            if rides.any():
+                goal[rides] = tcp[rides] - HOLDER_BACKOFF * finger[rides]
+                finger_goal[rides] = finger[rides]
+                open_goal[rides] = open_axis[rides]
+            return self._plan_path_world(arm, envs, goal, finger_goal, open_goal)
         goal = tcp + 0.015 * _UP - 0.03 * self._horizontal_unit(1, envs)
         return self._plan_path_world(arm, envs, goal, finger, open_axis)
 
@@ -1012,6 +1199,10 @@ class SkillsRuntime:
                 continue
             sign = 1.0 if float(axis @ finger[i]) >= 0 else -1.0
             q[i, -1] -= sign * theta
+            # Remember the signed roll so the seat un-roll (see
+            # `_plan_seat_unroll`) can RETRACE this rotation: the cube rose
+            # along this arc, so rotating the wrist back sweeps it DOWN again.
+            self._roll_delta[int(env)] = -sign * theta
         return q[:, None, :], ok
 
     def _plan_turn(self, envs: np.ndarray, quarter_turns: int):
