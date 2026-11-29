@@ -91,7 +91,13 @@ AGENT_UIDS = ("so101_pg-0", "so101_pg-1")
 """Dict action-space keys: agent_a (holder) first -- the trainer's and eval harness's
 convention (`callosum.experiments.arm.skills_agent_obs.ROLES`)."""
 
-_NEAR_TOL = 0.05  # m: a TCP within this of its grasp target counts as "near" (useless facts)
+_NEAR_TOL = 0.075
+"""m: a TCP within this of its grasp target counts as "near" (useless facts and the
+proximity pinch). The rotator's rim descent physically stalls ~2 cm short of its
+planned pose at the post-flip hang height (the wrist pitch pins at its limit, see
+`ROTATOR_TILT`); at 5 cm that stall left the TCP 5.6-5.8 cm from the active layer
+link, the proximity grasp fact never established, and every post-flip move
+deadlocked in approach/resync cycles. 7.5 cm covers the measured stall gap."""
 
 _GRASP_MIN_FORCE = 0.5  # N: per-jaw contact force that counts as a grip (the robot's default)
 _GRASP_MAX_ANGLE_DEG = (
@@ -274,14 +280,16 @@ class FaceTurnSkills(TwoSO101Base):
     def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
         # Places both arms and the cube root (upright, jittered) -- the parent's reset.
         super()._initialize_episode(env_idx, options)
-        # Bias the cube home toward the rotator (see FaceTurnSkillsConfig.cube_home_x):
+        # Bias the cube home toward the rotator (see FaceTurnSkillsConfig.cube_home_x),
+        # then clamp X into the holder's reachable region (cube_home_x_max): both are
         # applied right after the parent's centred placement, BEFORE body_init_pos is
-        # latched below, so the spawn AND the post-flip drag-home target both carry it.
-        if self.skills_config.cube_home_x:
+        # latched below, so the spawn AND the post-flip drag-home target both carry them.
+        if self.skills_config.cube_home_x or self.skills_config.cube_home_x_max < 1.0:
             from mani_skill.utils.structs.pose import Pose
 
             shifted = self.cube.pose.p[env_idx].clone()
             shifted[:, 0] += self.skills_config.cube_home_x
+            shifted[:, 0] = torch.clamp(shifted[:, 0], max=self.skills_config.cube_home_x_max)
             self.cube.set_pose(Pose.create_from_pq(p=shifted, q=self.cube.pose.q[env_idx]))
         cfg = self.skills_config
         b = len(env_idx)
@@ -873,7 +881,12 @@ class FaceTurnSkills(TwoSO101Base):
         done = self._plan_index >= cfg.plan_length
         pos_drift = torch.linalg.norm(self.cube.pose.p - self.body_init_pos, dim=1)
         layer_speed = self.cube.get_qvel().abs().max(dim=1).values
-        settled = layer_speed < cfg.body_settle_qvel
+        # The root link's linear speed closes the layer-only hole: the layer qvel
+        # is zero for LOCKED layers, so a cube in FREE FALL (released mid-air
+        # above home) read as "settled" and success latched mid-drop, before the
+        # landing scatter ever happened.
+        root_speed = torch.linalg.norm(self.core_link.linear_velocity, dim=1)
+        settled = (layer_speed < cfg.body_settle_qvel) & (root_speed < cfg.body_settle_root_vel)
         stable = (pos_drift < cfg.body_pos_tol) & settled
         success = done & stable
         # Latch the sim-step count of the first success (idempotent; evaluate runs per
