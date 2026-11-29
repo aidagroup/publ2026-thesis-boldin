@@ -236,3 +236,18 @@ GPU даёт 10–50× и позволяет параллельные симул
 - В `main` — только проверенное на сервере; push в step-ветку регулярно.
 - Никаких симуляций/тренировок на маке, кроме разрешённых 1–2-средовых CPU-проб.
 - Отчёты экспериментов: метрики + артефакты (логи/видео) на cloud-диске.
+
+
+### Bi-JEPA на skill-уровне (issue #3, ветка step/2.4-wrench-cube, 2026-11-29)
+
+Цель: заменить zero-stub `predicted`-режим арм-skill тренера настоящим Bi-JEPA (`callosum/common/bijepa.py`) и честно измерить абляцию `none`/`oracle`/`predicted` на E1.
+
+- [x] `callosum/experiments/arm/skills_bijepa.py` — интеграционный слой: построение BiJEPA (obs-ширины = own-блоки ролей), `SkillsLatentBuilder` (катящиеся own-obs окна + ẑ_partner к входу политики), aux-лосс с целью «own-история → латент obs ПАРТНЁРА НА СЛЕДУЮЩЕМ решении» (EMA-target), сохранение/загрузка `bijepa_*.pt`, пробы (next-partner-primitive / AUC-anticipation / latent MSE-R² / latent_stats).
+- [x] `ppo_config.py`: флаги `--use-bijepa`, `--latent-dim` (32), `--bijepa-history-len` (4), `--aux-coef`; валидация `use_bijepa → partner_mode=none`.
+- [x] `trainer.py` (discrete-ветка): `--use-bijepa` — ẑ на входе CategoricalPolicy, буферы own-историй, aux-апдейт на каждой итерации, latent_stats+probe в TensorBoard, bijepa-состояние в чекпоинтах (`bijepa_latest.pt`/`bijepa_best.pt`), resume.
+- [x] `train_skills_bc.py`: `--use-bijepa` — энкодер/предиктор обучаются aux-лоссом на BC-роллаутах (train-сплит эпизодов), политика получает [own, ẑ]; проб-метрики в отчёте.
+- [x] Тесты `tests/experiments/arm/test_skills_bijepa.py`: ширины, маски без утечки oracle, aux-градиенты/EMA, checkpoint round-trip, конфиг-валидация.
+- [x] Абляция на поде: E1 (plan U), 3 режима × 3 сида × ≥64 эп. честного eval + пробы Bi-JEPA.
+- Результат: зафиксирован в `docs/results-arm-bijepa-e1.md`.
+
+Решение по сходимости: IPPO на CPU PhysX зажат в 1 env (`clamp_envs_for_cpu_backend`) — обучение с нуля там неосуществимо за разумное время; рабочая линия E1 — BC (0.719/64 на main). Абляция идёт через BC-пайплайн (как разрешено заданием), IPPO-интеграция — кодом + smoke-проверкой.
