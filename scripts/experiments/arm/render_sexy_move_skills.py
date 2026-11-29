@@ -84,11 +84,12 @@ SUBTITLE = (
     "scripted conductor = skill-level upper bound"
 )
 
-DEFAULT_EYE = (0.15, -0.16, 0.11)
-DEFAULT_TARGET = (0.0, 0.0, 0.03)
-"""Camera pose (m): the three-quarter view of `render_face_turn_arms.py` (both arm bases and
-the cube at 640x480, 0.85 rad fov)."""
-DEFAULT_FOV = 0.70
+DEFAULT_EYE = (0.26, -0.29, 0.19)
+DEFAULT_TARGET = (0.0, -0.02, 0.04)
+"""Camera pose (m): pulled-back three-quarter view so the WHOLE cube (all six coloured
+faces) and both SO-ARM101 bases stay in frame at 640x480 (the holder stands at
+`(0, -0.32)`, the rotator at `(0.24, 0)`, see `callosum.experiments.arm.layout`)."""
+DEFAULT_FOV = 0.75
 
 MP4_NAME = "demo_sexy_move.mp4"
 LEARNED_MP4_NAME = "demo_arms_learned_turn.mp4"
@@ -97,11 +98,12 @@ LEARNED_GIF_NAME = "demo_arms_learned_turn_preview.gif"
 JSON_NAME = "demo_sexy_move.json"
 LEARNED_JSON_NAME = "demo_arms_learned_turn.json"
 STILL_NAMES = (
-    "demo_sexy_move_frame0.png",
-    "demo_sexy_move_flip.png",
-    "demo_sexy_move_turn.png",
-    "demo_sexy_move_success.png",
+    "frame0",
+    "flip",
+    "turn",
+    "success",
 )
+"""Stem suffixes of the four stills; the prefix is the policy's clip name."""
 
 TURN_STILL_MIN_DEG = 25.0
 TURN_STILL_MAX_DEG = 75.0
@@ -196,12 +198,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Do not add the render-only cyan (active layer) / black (core) markers.",
     )
     parser.add_argument(
-        "--show-all-slabs",
-        action="store_true",
+        "--inactive-slab-mode",
+        choices=("color", "transparent", "hide"),
+        default="color",
         help=(
-            "Keep all six layer slabs visible. By default the five inactive slabs are "
-            "hidden in the CPU renderer (they overlap at the edges and read as a broken "
-            "cube), leaving only the core + the active layer."
+            "How the five inactive layer slabs are drawn: 'color' keeps every face in its "
+            "real cube colour (default, the whole cube reads as a Rubik's cube), "
+            "'transparent' dims them to alpha 0.35, 'hide' removes them (the old broken "
+            "look). The active layer is always full colour plus the cyan marker."
         ),
     )
     args = parser.parse_args(argv)
@@ -444,9 +448,11 @@ def _run_demo(args: argparse.Namespace) -> dict:
     created_markers: list = []
 
     class FaceTurnSkillsDemo(FaceTurnSkills):
-        """`FaceTurnSkills-v0` + a close-up demo camera, render-only markers and the
-        inactive slabs hidden (in the CPU renderer they overlap at the edges and read
-        as a broken cube, which is exactly the complaint the close-up demo addresses)."""
+        """`FaceTurnSkills-v0` + a pulled-back demo camera and render-only turn markers.
+
+        All six colour-face slabs stay visible (the cube reads as a Rubik's cube);
+        `--inactive-slab-mode` offers transparent/hide fallbacks for render artifacts.
+        The cyan bar marker plus the angle dial keep the 90 deg turn readable."""
 
         @property
         def _default_human_render_camera_configs(self):
@@ -455,13 +461,14 @@ def _run_demo(args: argparse.Namespace) -> dict:
         def _load_scene(self, options: dict):
             super()._load_scene(options)
             active = fixed_plan[0].face
-            if not args.show_all_slabs:
-                # DIM the inactive slabs instead of hiding them: hiding leaves the core as
-                # a floating box, dimming keeps the cube readable while the bright active
-                # layer plus the cyan marker make the 90 deg turn unambiguous.
-                dim_material = sapien.render.RenderMaterial(
-                    base_color=[0.11, 0.12, 0.15, 1.0], roughness=0.9
-                )
+            if args.inactive_slab_mode != "color":
+                # The default shows ALL six slabs in their real face colours, so the cube
+                # reads as a Rubik's cube; these opt-out modes exist for render-artifact
+                # fallbacks: 'transparent' keeps the geometry with alpha 0.35 inactive
+                # slabs (the bright active layer still dominates), 'hide' is the old
+                # core-plus-active-layer look that read as a "strange model".
+                from callosum.experiments.arm.skills_cube import FACE_COLORS
+
                 for face, link in self.layer_links.items():
                     if face == active:
                         continue
@@ -471,9 +478,16 @@ def _run_demo(args: argparse.Namespace) -> dict:
                         )
                         if component is None:
                             continue
+                        if args.inactive_slab_mode == "hide":
+                            component.visibility = 0
+                            continue
+                        color = FACE_COLORS[face]
+                        slab_material = sapien.render.RenderMaterial(
+                            base_color=[color[0], color[1], color[2], 0.35]
+                        )
                         try:
                             for shape in component.render_shapes:
-                                shape.material = dim_material
+                                shape.material = slab_material
                         except Exception:  # noqa: BLE001 - fall back to hiding this slab
                             component.visibility = 0
             if args.no_markers:
@@ -497,7 +511,7 @@ def _run_demo(args: argparse.Namespace) -> dict:
             # CORE frame rotated by the layer joint angle each frame: attaching it to the
             # layer link put it inside the slab (its local frame's +z sign is not the
             # outward normal for every face), while this version shows the 90 deg turn
-            # unambiguously for the U move.
+            # unambiguously for the U move. SAPIEN quaternions are (w, x, y, z).
             created_markers.append(
                 (
                     add_marker(
@@ -608,7 +622,8 @@ def _run_demo(args: argparse.Namespace) -> dict:
             if link == "layer_bar":
                 angle = float(base.cube.get_qpos()[0][base.layer_col[fixed_plan[0].face]])
                 half = 0.5 * angle
-                spin = sapien.Pose(q=[0.0, 0.0, math.sin(half), math.cos(half)])
+                # (w, x, y, z): a rotation about the cube's z axis by the layer angle.
+                spin = sapien.Pose(q=[math.cos(half), 0.0, 0.0, math.sin(half)])
                 marker.set_pose(base.cube.pose * sapien.Pose([0.010, 0.0, local]) * spin)
             else:
                 marker.set_pose(link.pose * sapien.Pose(local.p, local.q))
@@ -760,7 +775,9 @@ def _run_demo(args: argparse.Namespace) -> dict:
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    stills = _write_stills(out, decorated, metas, frames)
+    still_prefix = LEARNED_MP4_NAME[: -len(".mp4")] if learned else MP4_NAME[: -len(".mp4")]
+    intro_frames = len(decorated) - len(frames) - hold_frames
+    stills = _write_stills(out, decorated, metas, frames, still_prefix, intro_frames)
     summary = {
         "success": success,
         "policy": args.policy,
@@ -850,15 +867,24 @@ def _run_demo(args: argparse.Namespace) -> dict:
 def _write_stills(
     out: Path,
     decorated: list[np.ndarray],
-    metas: list[dict],
+    metas: list[np.ndarray] | list[dict],
     frames: list[np.ndarray],
+    still_prefix: str,
+    intro_frames: int = 0,
 ) -> list[str]:
-    """Save four stills: reset, a flip in progress, a turn in progress, the final state."""
+    """Save four stills: reset, a flip in progress, a turn in progress, the final state.
+
+    Meta indices count RENDERED frames, so they are shifted by `intro_frames` when indexing
+    `decorated` (whose head is the intro hold)."""
     reset_index = 0
     flip_index = next(
         (i for i, meta in enumerate(metas) if meta["holder"] in ("flip90", "flip180")),
         None,
     )
+    # The layer turn is fast (a couple of decisions), so the 25-75 deg window can fall
+    # between sampled frames: fall back to the first mid-turn frame (0 < angle < target)
+    # before giving up on the final frame.
+    target = metas[-1]["target_deg"] if metas else 90.0
     turn_index = next(
         (
             i
@@ -867,11 +893,22 @@ def _write_stills(
         ),
         None,
     )
+    if turn_index is None:
+        turn_index = next(
+            (i for i, meta in enumerate(metas) if 1e-6 < meta["angle_deg"] < target - 1e-6),
+            None,
+        )
+
+    def pick(meta_index: int | None) -> np.ndarray:
+        if meta_index is None:
+            return decorated[-1]
+        return decorated[min(intro_frames + meta_index, len(decorated) - 1)]
+
     picks = {
-        STILL_NAMES[0]: decorated[reset_index],
-        STILL_NAMES[1]: decorated[flip_index if flip_index is not None else len(decorated) - 1],
-        STILL_NAMES[2]: decorated[turn_index if turn_index is not None else len(decorated) - 1],
-        STILL_NAMES[3]: decorated[-1],
+        f"{still_prefix}_{STILL_NAMES[0]}.png": pick(reset_index),
+        f"{still_prefix}_{STILL_NAMES[1]}.png": pick(flip_index),
+        f"{still_prefix}_{STILL_NAMES[2]}.png": pick(turn_index),
+        f"{still_prefix}_{STILL_NAMES[3]}.png": decorated[-1],
     }
     if flip_index is None or turn_index is None:
         print(
