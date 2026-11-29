@@ -251,3 +251,15 @@ GPU даёт 10–50× и позволяет параллельные симул
 - Результат: зафиксирован в `docs/results-arm-bijepa-e1.md`.
 
 Решение по сходимости: IPPO на CPU PhysX зажат в 1 env (`clamp_envs_for_cpu_backend`) — обучение с нуля там неосуществимо за разумное время; рабочая линия E1 — BC (0.719/64 на main). Абляция идёт через BC-пайплайн (как разрешено заданием), IPPO-интеграция — кодом + smoke-проверкой.
+
+### R-гейт и flip-drift фикс (2026-11-29, агент sexy-finish)
+
+Цель: R success ≥0.8 на 10 envs (conductor, без инъекций), затем полный план R U R' U' и демо.
+
+- [x] Диагностика по `trace_flip_drift.py` (gate-r-trace*.log на поде). Провалы двух типов:
+  1. env1/7/8: подход держателя IK-парковался на краю спавн-бокса (x≥3.6 см) — захват закрывался на воздухе, 8 ретраев, капитуляция.
+  2. env2/3: seat-`lower` (unroll) поднимал куб до 10–13 см и прижимал между паддами — release не открывался.
+- [x] Фиксы в `skills_runtime.py`: loose angle_tol на sweep-этапе подхода держателя; расширение `_IK_SEED_NUDGES` (pitch/shoulder); кламп спавна `cube_home_x_max=0.033` (`skills_config.py`/`skills_env.py`); seat-unroll теперь РЕТРЕЙС записанной дельты roll флипа (`_roll_delta`), descend — live-relative press+drag; медленный retreat (`speed_scale=SEAT_SPEED`).
+- [x] Проба достижимости `scripts/experiments/arm/probe_holder_reach.py`: 0.60 → 0.89 → (с клампом) ~1.0 по 100 envs.
+- [~] R-гейт: 0.50 → 0.70 (trace6, seed 0, 10 envs, 320 решений; провалы: недосаженный куб + смахивание при retreat). trace7 (медленный retreat) — на проверке.
+- [ ] Полный план R U R' U' и демо — не начаты (бюджет времени).
