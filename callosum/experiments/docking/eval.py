@@ -3,16 +3,23 @@
 Loads a `latest.pt` checkpoint of `callosum.experiments.cube_wrench.train` (weights + config) and
 runs the two deterministic (greedy) policies for `--episodes` episodes of `Docking-v0`. The
 checkpoint's config supplies the task parameters (`DockingConfig`: physics, tolerances, reward,
-`obs_delay_steps`), so a run is judged with exactly the environment it was trained on.
+`obs_delay_steps`, `observe_partner_velocity`), so a run is judged with exactly the environment
+it was trained on.
 
 The ablation's three policy **input modes** are supported exactly as in the coop evaluator:
 
-* `none` -- the env observation only (`partner_mode="none"`, 13 fields);
-* `oracle` -- the env's privileged partner block (`partner_mode="oracle"`, 19 fields: the
-  partner berth one-hot and its applied action);
+* `none` -- the env observation only (`partner_mode="none"`, 13 fields; 11 in the no-velocity
+  variant);
+* `oracle` -- the env's privileged partner block (`partner_mode="oracle"`, 19 fields; 17 in the
+  no-velocity variant: the partner berth one-hot and its applied action);
 * `predicted` -- Bi-JEPA: the agent's own observation history is encoded and the partner
   predictor produces `ẑ_j`, appended to the own observation. The env still runs with
   `partner_mode="none"`, so the agent never sees the partner block it is asked to predict.
+
+`observe_partner_velocity=False` (the checkpoint's config field, never an eval flag) drops the
+2-wide partner velocity block from the env observation, so the policy input is built from the
+partner position only. The evaluator reads the field back from the payload and reports it in
+the JSON (`"observe_partner_velocity"`), so the summariser can tell the two layouts apart.
 
 The input mode is taken from `--input-mode`, or inferred from the checkpoint when the flag is
 omitted; a mismatch fails before anything is built (`wrench_ppo.check_checkpoint_compat`).
@@ -265,7 +272,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"eval {args.checkpoint} | task {cfg.task} | input_mode {input_mode} (env "
-        f"partner_mode {env_mode}, obs_delay {obs_delay_steps}) | device {args.device} | "
+        f"partner_mode {env_mode}, obs_delay {obs_delay_steps}, observe_partner_velocity "
+        f"{bool(env_config.observe_partner_velocity)}) | device {args.device} | "
         f"policy input {cfg.env_obs_size + latent_dim} | "
         f"{args.episodes} episodes from held-out seed {args.seed + EVAL_SEED_OFFSET} | "
         "greedy policies",
@@ -280,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         "input_mode": input_mode,
         "partner_mode": env_mode,
         "obs_delay_steps": obs_delay_steps,
+        "observe_partner_velocity": bool(env_config.observe_partner_velocity),
         "device": args.device,
         "policy_input_size": cfg.env_obs_size + latent_dim,
         "latent_dim": latent_dim,

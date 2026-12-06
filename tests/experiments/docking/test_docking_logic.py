@@ -52,6 +52,52 @@ def test_observation_widths_are_13_and_19() -> None:
     assert len(obs_fields("oracle")) == len(obs_fields("none")) + 6
 
 
+def test_hiding_the_partner_velocity_gives_11_and_17() -> None:
+    """`observe_partner_velocity=False` drops exactly the 2-wide partner velocity block."""
+    assert obs_size("none", observe_partner_velocity=False) == 11
+    assert obs_size("oracle", observe_partner_velocity=False) == 17
+    assert DOCKING_SPEC.size("none", observe_partner_velocity=False) == 11
+    assert DOCKING_SPEC.size("oracle", observe_partner_velocity=False) == 17
+    # The default and the explicit `True` are the original 13/19 layout.
+    assert obs_size("none", observe_partner_velocity=True) == 13
+    assert obs_size("oracle", observe_partner_velocity=True) == 19
+    fields = obs_fields("none", observe_partner_velocity=False)
+    assert fields == (
+        "own_px",
+        "own_py",
+        "own_vx",
+        "own_vy",
+        "own_berth_0",
+        "own_berth_1",
+        "own_berth_2",
+        "own_berth_3",
+        "partner_px",
+        "partner_py",
+        "time_fraction",
+    )
+    assert "partner_vx" not in fields and "partner_vy" not in fields
+    # The hidden block is the only difference: every other field keeps its name and order.
+    assert obs_fields("none", observe_partner_velocity=False) == tuple(
+        field for field in obs_fields("none") if field not in ("partner_vx", "partner_vy")
+    )
+    # The oracle block is appended at the shifted offset (11 + 6 = 17, not 13 + 6 = 19).
+    assert obs_fields("oracle", observe_partner_velocity=False)[11:] == (
+        "partner_berth_0",
+        "partner_berth_1",
+        "partner_berth_2",
+        "partner_berth_3",
+        "partner_action_0",
+        "partner_action_1",
+    )
+    assert obs_index("none", "partner_py", observe_partner_velocity=False) == 9
+    assert obs_index("none", "time_fraction", observe_partner_velocity=False) == 10
+    assert obs_index("oracle", "partner_action_1", observe_partner_velocity=False) == 16
+    with pytest.raises(ValueError, match="not in the"):
+        obs_index("none", "partner_vx", observe_partner_velocity=False)
+    with pytest.raises(ValueError, match="not in the"):
+        obs_index("oracle", "partner_vy", observe_partner_velocity=False)
+
+
 def test_observation_field_order_is_the_designed_one() -> None:
     """Own p, own v, own berth one-hot, partner p/v, time; oracle adds partner berth/action."""
     assert obs_fields("none") == (
@@ -116,6 +162,47 @@ def test_build_observation_places_every_block() -> None:
     np.testing.assert_allclose(right[:4], [-1.0, -2.0, 0.5, 0.6], atol=1e-6)
     np.testing.assert_allclose(right[13:17], [0.0, 0.0, 1.0, 0.0], atol=0)
     np.testing.assert_allclose(right[17:19], [0.3, -0.4], atol=1e-6)
+
+
+def test_build_observation_without_the_partner_velocity() -> None:
+    """The no-velocity reference has 11/17 fields and never reads the partner's `v`."""
+    values = {
+        "left_p": (1.0, 2.0),
+        "left_v": (0.1, -0.2),
+        "left_berth": berth_one_hot(2),
+        "left_action": (0.3, -0.4),
+        "right_p": (-1.0, -2.0),
+        "right_v": (0.5, 0.6),
+        "right_berth": berth_one_hot(0),
+        "right_action": (-0.7, 0.8),
+        "time_fraction": 0.25,
+    }
+    left = build_observation(values, "left", "none", observe_partner_velocity=False)
+    assert left.shape == (11,)
+    assert left.dtype == np.float32
+    np.testing.assert_allclose(left[:4], [1.0, 2.0, 0.1, -0.2], atol=1e-6)
+    np.testing.assert_allclose(left[4:8], [0.0, 0.0, 1.0, 0.0], atol=0)
+    np.testing.assert_allclose(left[8:10], [-1.0, -2.0], atol=1e-6)
+    assert left[10] == 0.25
+    # The oracle block moves from columns 13..18 to 11..16.
+    left_oracle = build_observation(values, "left", "oracle", observe_partner_velocity=False)
+    assert left_oracle.shape == (17,)
+    np.testing.assert_allclose(left_oracle[11:15], [1.0, 0.0, 0.0, 0.0], atol=0)
+    np.testing.assert_allclose(left_oracle[15:17], [-0.7, 0.8], atol=1e-6)
+    right = build_observation(values, "right", "oracle", observe_partner_velocity=False)
+    np.testing.assert_allclose(right[:4], [-1.0, -2.0, 0.5, 0.6], atol=1e-6)
+    np.testing.assert_allclose(right[8:10], [1.0, 2.0], atol=1e-6)
+    np.testing.assert_allclose(right[11:15], [0.0, 0.0, 1.0, 0.0], atol=0)
+    np.testing.assert_allclose(right[15:17], [0.3, -0.4], atol=1e-6)
+    # The partner velocity key is not looked up when the block is hidden...
+    without_partner_velocity = {key: value for key, value in values.items() if key != "right_v"}
+    np.testing.assert_array_equal(
+        build_observation(without_partner_velocity, "left", "none", observe_partner_velocity=False),
+        left,
+    )
+    # ...but the original layout still requires it.
+    with pytest.raises(KeyError):
+        build_observation(without_partner_velocity, "left", "none")
 
 
 def test_berth_one_hot_and_partner_helpers_validate() -> None:
@@ -370,6 +457,7 @@ def test_config_defaults_match_the_task_design() -> None:
     assert cfg.min_start_separation == 0.35
     assert (cfg.position_shaping_coef, cfg.velocity_shaping_coef) == (0.5, 0.05)
     assert cfg.obs_delay_steps == 0
+    assert cfg.observe_partner_velocity is True
     assert cfg.seed == 0
     # The frozen dataclass cannot be mutated after validation.
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -384,6 +472,7 @@ def test_config_helper_forwards_the_delay_and_overrides() -> None:
     assert docking_config(obs_delay_steps=3).obs_delay_steps == 3
     short = docking_config(max_control_steps=10)
     assert short.max_control_steps == 10 and short.obs_delay_steps == 0
+    assert docking_config(observe_partner_velocity=False).observe_partner_velocity is False
     with pytest.raises(ValueError, match="obs_delay_steps"):
         docking_config(obs_delay_steps=MAX_OBS_DELAY_STEPS + 1)
 

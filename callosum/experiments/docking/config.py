@@ -15,7 +15,9 @@ no counterpart here. The defaults are the design's fixed values (re-exported fro
   shaping coefficients (`position_shaping_coef`, `velocity_shaping_coef`);
 * the episode start randomisation (`start_radius_range`, `min_start_separation`);
 * the deterministic observation delay (`obs_delay_steps`, the same regime as the coop suite,
-  `0..MAX_OBS_DELAY_STEPS`, both agents) and the fallback `seed`.
+  `0..MAX_OBS_DELAY_STEPS`, both agents) and the fallback `seed`;
+* the observation layout switch (`observe_partner_velocity`: `True` keeps the original 13/19
+  fields, `False` hides the partner velocity block and leaves 11/17).
 
 Like `callosum.experiments.cube_wrench.config` and `callosum.experiments.coop_tasks.config` this
 module is pure stdlib + numpy on purpose: it must import and validate on macOS/CI (the docking
@@ -75,6 +77,11 @@ class DockingConfig:
         velocity_shaping_coef: Weight of the speed term of the potential.
         obs_delay_steps: Deterministic observation delay `K` in control steps for BOTH agents
             (`0..MAX_OBS_DELAY_STEPS`, one value per run; the semantics are the coop suite's).
+        observe_partner_velocity: Keep the partner's velocity block in the observation. `True`
+            (default) is the original 13/19-wide layout; `False` is the no-velocity variant
+            (11/17), where the partner's heading is not directly readable from one frame and
+            the intent must come from the partner berth (`oracle`) or the own history
+            (Bi-JEPA `predicted` with `history_len > 1`).
         seed: Fallback base episode seed of the env when `reset(seed=None)` is called.
     """
 
@@ -96,6 +103,7 @@ class DockingConfig:
     position_shaping_coef: float = POTENTIAL_POSITION_COEF
     velocity_shaping_coef: float = POTENTIAL_VELOCITY_COEF
     obs_delay_steps: int = 0
+    observe_partner_velocity: bool = True
     seed: int = 0
 
     @property
@@ -192,7 +200,8 @@ def docking_config(*, obs_delay_steps: int = 0, **overrides: object) -> DockingC
     Args:
         obs_delay_steps: The per-run deterministic observation delay `K` in control steps
             (`0..MAX_OBS_DELAY_STEPS`, both agents).
-        **overrides: Fields of the config dataclass to override (validated by the dataclass).
+        **overrides: Fields of the config dataclass to override (validated by the dataclass),
+            e.g. `observe_partner_velocity=False` for the no-velocity observation variant.
 
     Returns:
         The frozen, validated config.

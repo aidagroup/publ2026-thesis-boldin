@@ -25,7 +25,9 @@ The observation layout, the start/berth sampling and the success/failure/reward/
 are NOT duplicated here as a specification: the layout width comes from
 `callosum.experiments.docking.logic.obs_size`, the episodes are sampled by its pure stdlib
 sampler (on the host, then uploaded), and `_build_observations` asserts the assembled width
-against the layout. The pure reference `logic.build_observation` builds the same vector from
+against the layout. The layout is `DockingConfig.observe_partner_velocity`-dependent: the
+original 13/19-wide observation includes the partner velocity block, the no-velocity variant
+(11/17) omits it. The pure reference `logic.build_observation` builds the same vector from
 role-tagged values, and the tests pin the env's tensor output against it.
 
 Observation delay (`PLAN.md` "A. Режим задержки наблюдения"): `config.obs_delay_steps = K` lags
@@ -121,7 +123,8 @@ class DockingBatchGPU:
     Attributes:
         torch_io: Marker for the trainer/evaluator: `reset`/`step` consume and return tensors.
         num_envs: Number of worlds stepped together.
-        obs_dim: Width of one agent's flat observation (13 under `none`, 19 under `oracle`).
+        obs_dim: Width of one agent's flat observation (13 under `none`, 19 under `oracle`;
+            11/17 when the config hides the partner velocity).
         action_dim: Width of one action (2: the normalized `(ux, uy)` thrust direction).
         config: The validated `DockingConfig` of the run.
         partner_mode: `"none"` or `"oracle"` (the env's partner visibility).
@@ -143,7 +146,9 @@ class DockingBatchGPU:
         Args:
             num_envs: Number of worlds stepped together (>= 1).
             partner_mode: `"none"` (13-field observation) or `"oracle"` (19-field, adds the
-                partner berth one-hot and the partner APPLIED action).
+                partner berth one-hot and the partner APPLIED action). The partner velocity
+                block is included only when the config's `observe_partner_velocity` is `True`;
+                otherwise the observation is 2 fields narrower (11/17).
             config: The task config; `docking_config()`'s defaults when `None`.
             seed: Base episode seed of the auto-reset stream (`reset(seed)` seeds world `i`
                 with `seed + i`; auto-resets continue from `seed + num_envs`, exactly like
@@ -175,7 +180,9 @@ class DockingBatchGPU:
                 f"DockingBatchGPU asked for device={device!r}, but no CUDA device is available; "
                 "run the CPU smoke/tests with device='cpu' (the pod runs the sweeps on CUDA)"
             )
-        self.obs_dim = obs_size(partner_mode)
+        self.obs_dim = obs_size(
+            partner_mode, observe_partner_velocity=self.config.observe_partner_velocity
+        )
         self.action_dim = ACTION_DIM
         # Deterministic observation delay (the shared regime): one `K` per run for both agents.
         self.obs_delay_steps = validate_obs_delay_steps(self.config.obs_delay_steps)
@@ -258,12 +265,23 @@ class DockingBatchGPU:
 
     # --- observations -------------------------------------------------------------------
     def _build_observations(self) -> dict[str, torch.Tensor]:
-        """Both agents' flat observation vectors for the CURRENT state and step counters."""
+        """Both agents' flat observation vectors for the CURRENT state and step counters.
+
+        The blocks are the layout of `callosum.experiments.docking.logic.DOCKING_SPEC`: own
+        `p`/`v`, own berth one-hot, partner `p`, the partner velocity block only when
+        `config.observe_partner_velocity` is set, the time fraction, and for `oracle` the
+        partner berth one-hot plus the partner's applied action. The assembled width is
+        asserted against the same layout, so the flag and the spec cannot drift apart.
+        """
         self._time_fraction[:, 0] = self._step.to(torch.float32) / self.config.max_control_steps
         one_hot = {
             role: torch.nn.functional.one_hot(self._berth[role], N_BERTHS).to(torch.float32)
             for role in AGENT_KEYS
         }
+        observe_partner_velocity = bool(self.config.observe_partner_velocity)
+        observed_width = obs_size(
+            self.partner_mode, observe_partner_velocity=observe_partner_velocity
+        )
         observations: dict[str, torch.Tensor] = {}
         for role in AGENT_KEYS:
             partner = partner_of(role)
@@ -272,16 +290,17 @@ class DockingBatchGPU:
                 self._velocity[role],
                 one_hot[role],
                 self._position[partner],
-                self._velocity[partner],
-                self._time_fraction,
             ]
+            if observe_partner_velocity:
+                parts.append(self._velocity[partner])
+            parts.append(self._time_fraction)
             if self.partner_mode == "oracle":
                 parts.extend((one_hot[partner], self._last_applied[partner]))
             observation = torch.cat(parts, dim=1)
-            if observation.shape[1] != self.obs_dim:
+            if observation.shape[1] != observed_width:
                 raise RuntimeError(
                     f"assembled a {observation.shape[1]}-wide observation, but the "
-                    f"{self.partner_mode!r} layout is {self.obs_dim} wide"
+                    f"{self.partner_mode!r} layout is {observed_width} wide"
                 )
             observations[role] = observation
         return observations

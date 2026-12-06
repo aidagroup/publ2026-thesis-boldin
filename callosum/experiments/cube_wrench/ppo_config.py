@@ -174,7 +174,12 @@ def _resolve_runtime_defaults(values: dict, explicit: set[str]) -> tuple[dict, s
     return values, explicit
 
 
-def task_obs_size(task: str, partner_mode: str, occlusion: str = "none") -> int:
+def task_obs_size(
+    task: str,
+    partner_mode: str,
+    occlusion: str = "none",
+    observe_partner_velocity: bool = True,
+) -> int:
     """Width of one agent's flat env observation of `task` under `partner_mode`/`occlusion`.
 
     Single place the trainer, the checkpoint-compatibility check and the evaluators ask for
@@ -188,15 +193,24 @@ def task_obs_size(task: str, partner_mode: str, occlusion: str = "none") -> int:
         occlusion: `"none"` or `"partner"` (the toss-catch hidden-partner variant); the cube has
             no occlusion variant and docking has no per-agent shared fields, so only `"none"`
             is accepted for them.
+        observe_partner_velocity: Docking-only observation switch (`True` keeps the partner
+            velocity block, `False` hides it); the other tasks always observe the partner, so
+            only `True` is accepted for them.
 
     Returns:
         The flat observation width.
 
     Raises:
-        ValueError: for an unknown task or an occlusion the task does not support.
+        ValueError: for an unknown task, an occlusion the task does not support, or a
+            non-default `observe_partner_velocity` outside docking.
     """
     if task not in TASKS:
         raise ValueError(f"task must be one of {TASKS}, got {task!r}")
+    if not observe_partner_velocity and task != "docking":
+        raise ValueError(
+            "observe_partner_velocity is only defined for --task docking (the other tasks "
+            f"always observe the partner), got task={task!r}"
+        )
     if task == "cube":
         if occlusion != "none":
             raise ValueError(f"the cube task has no occlusion variant, got occlusion={occlusion!r}")
@@ -207,7 +221,7 @@ def task_obs_size(task: str, partner_mode: str, occlusion: str = "none") -> int:
                 "the docking task has no occlusion variant (its observation hides the partner "
                 f"berth by design), got occlusion={occlusion!r}"
             )
-        return docking_obs_size(partner_mode)
+        return docking_obs_size(partner_mode, observe_partner_velocity=observe_partner_velocity)
     return coop_obs_size(task, partner_mode, occlusion=occlusion)
 
 
@@ -281,8 +295,9 @@ class WrenchPPOConfig:
     partner_mode: str = "none"
     """Partner-visibility mode of the *env*: "none" (control) or "oracle" (upper bound); it
     also fixes the env observation width (the cube: 26 or 35; the coop tasks: see
-    `coop_obs_size`; docking: 13 or 19). The third ablation arm, `predicted`, is not an env
-    mode: it is `partner_mode="none"` plus `use_bijepa=True` (see :attr:`input_mode`)."""
+    `coop_obs_size`; docking: 13 or 19, or 11/17 with
+    `docking_observe_partner_velocity=False`). The third ablation arm, `predicted`, is not an
+    env mode: it is `partner_mode="none"` plus `use_bijepa=True` (see :attr:`input_mode`)."""
     occlusion: str = "none"
     """Hidden-partner observation variant of the toss-catch task (`PLAN.md` "Hidden-partner
     regime"): `"none"` (default) is the full shared block (the ball and BOTH paddles),
@@ -304,6 +319,15 @@ class WrenchPPOConfig:
     (both use the shared `callosum.common.obs_delay.ObservationDelayBuffer` semantics): a
     non-zero value with `task="cube"` is an error (the cube path is unchanged). Must be in
     `[0, MAX_OBS_DELAY_STEPS]` (`callosum.common.obs_delay`)."""
+    docking_observe_partner_velocity: bool = True
+    """Whether `Docking-v0` keeps the partner's velocity in the observation; only defined for
+    `--task docking`. `True` (default) is the original 13/19-wide layout. `False` is the
+    no-velocity variant of the docking iteration: the 2-wide partner velocity block is dropped
+    (11/17 fields), so the partner's intent is not directly readable from one frame and must
+    come from its berth (the `oracle` block) or from the agent's own observation history (the
+    Bi-JEPA `predicted` arm needs `history_len > 1` to see partner positions over time). A
+    non-default value with another task is rejected: the other observations always include the
+    partner."""
     num_envs: int = 128
     """Envs stepped in one Python loop per control step (the plan's training range is
     64-256; the vectorisation is a loop, see `callosum.experiments.cube_wrench.vec_env`)."""
@@ -404,6 +428,12 @@ class WrenchPPOConfig:
                 "obs_delay_steps is only defined for the coop tasks (--task cartpole, "
                 "pendulum or toss): the cube path is unchanged, got "
                 f"task={self.task!r}, obs_delay_steps={self.obs_delay_steps}"
+            )
+        if not self.docking_observe_partner_velocity and self.task != "docking":
+            raise ValueError(
+                "docking_observe_partner_velocity is only defined for --task docking (the "
+                "other tasks always observe the partner), got "
+                f"task={self.task!r}, docking_observe_partner_velocity=False"
             )
         if self.backend not in BACKENDS:
             raise ValueError(f"backend must be one of {BACKENDS}, got {self.backend!r}")
@@ -518,10 +548,16 @@ class WrenchPPOConfig:
         """Width of one agent's flat *env* observation for this task and partner mode.
 
         The cube: 28 (`none`) / 45 (`oracle`) fields. The coop tasks: 11/17 (cart-pole) and
-        10/16 (pendulum); see `coop_obs_size`. Docking: 13 (`none`) / 19 (`oracle`). The policy
-        input under `predicted` appends `latent_dim` to this width.
+        10/16 (pendulum); see `coop_obs_size`. Docking: 13 (`none`) / 19 (`oracle`), or 11/17
+        when `docking_observe_partner_velocity=False` hides the partner velocity block. The
+        policy input under `predicted` appends `latent_dim` to this width.
         """
-        return task_obs_size(self.task, self.partner_mode, self.occlusion)
+        return task_obs_size(
+            self.task,
+            self.partner_mode,
+            self.occlusion,
+            self.docking_observe_partner_velocity,
+        )
 
     @property
     def action_size(self) -> int:
@@ -575,12 +611,15 @@ class WrenchPPOConfig:
         `callosum/experiments/docking/eval.py` build their envs from this instance, so a run and
         its evaluation use the same task parameters. For `--task docking` the returned config is
         a `DockingConfig` built by `callosum.experiments.docking.config.docking_config`, which
-        carries the observation delay of the run.
+        carries the observation delay and the partner-velocity observation switch of the run.
         """
         if self.task == "cube":
             raise ValueError("coop_env_config() is only defined for the coop/docking tasks")
         if self.task == "docking":
-            return docking_config(obs_delay_steps=self.obs_delay_steps)
+            return docking_config(
+                obs_delay_steps=self.obs_delay_steps,
+                observe_partner_velocity=self.docking_observe_partner_velocity,
+            )
         if self.task == "toss":
             return coop_config(
                 self.task, occlusion=self.occlusion, obs_delay_steps=self.obs_delay_steps

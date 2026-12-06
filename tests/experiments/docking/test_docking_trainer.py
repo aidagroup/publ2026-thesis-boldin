@@ -16,6 +16,7 @@ import pytest
 from callosum.experiments.cube_wrench.ppo_config import (
     TASKS,
     WrenchPPOConfig,
+    build_parser,
     checkpoint_task,
     default_backend,
     parse_args,
@@ -29,6 +30,10 @@ _DOCKING_OBS_NONE = 13
 """`Docking-v0` observation width under `partner_mode="none"`."""
 _DOCKING_OBS_ORACLE = 19
 """`Docking-v0` observation width under `partner_mode="oracle"`."""
+_DOCKING_OBS_NONE_NOVEL = 11
+"""`Docking-v0` `none` width when the partner velocity is hidden."""
+_DOCKING_OBS_ORACLE_NOVEL = 17
+"""`Docking-v0` `oracle` width when the partner velocity is hidden."""
 
 
 # --- pure config / CLI --------------------------------------------------------------------
@@ -39,11 +44,23 @@ def test_docking_is_a_first_class_trainer_task() -> None:
     assert TASKS == ("cube", "cartpole", "pendulum", "toss", "docking")
     assert task_obs_size("docking", "none") == _DOCKING_OBS_NONE
     assert task_obs_size("docking", "oracle") == _DOCKING_OBS_ORACLE
+    assert (
+        task_obs_size("docking", "none", observe_partner_velocity=False) == _DOCKING_OBS_NONE_NOVEL
+    )
+    assert (
+        task_obs_size("docking", "oracle", observe_partner_velocity=False)
+        == _DOCKING_OBS_ORACLE_NOVEL
+    )
     assert task_action_size("docking") == 2
     assert checkpoint_task({"config": {"task": "docking"}}) == "docking"
     # Occlusion has no meaning on the docking observation; it must be rejected there.
     with pytest.raises(ValueError, match="docking task has no occlusion"):
         task_obs_size("docking", "none", "partner")
+    # The partner-velocity switch is docking-only: another task must refuse the non-default.
+    with pytest.raises(ValueError, match="only defined for --task docking"):
+        task_obs_size("cube", "none", observe_partner_velocity=False)
+    with pytest.raises(ValueError, match="only defined for --task docking"):
+        WrenchPPOConfig(task="cube", docking_observe_partner_velocity=False)
     with pytest.raises(ValueError, match="only defined for --task toss"):
         WrenchPPOConfig(task="docking", occlusion="partner")
 
@@ -72,11 +89,30 @@ def test_docking_config_is_sized_and_carries_the_delay() -> None:
     delayed = WrenchPPOConfig(task="docking", obs_delay_steps=2)
     assert delayed.coop_env_config().obs_delay_steps == 2
     assert delayed.policy_input_size == predicted.policy_input_size - predicted.latent_dim
+    # The partner-velocity switch is forwarded to the env config and shrinks the layout.
+    assert cfg.docking_observe_partner_velocity is True
+    explained = WrenchPPOConfig(task="docking", docking_observe_partner_velocity=False)
+    assert explained.env_obs_size == _DOCKING_OBS_NONE_NOVEL
+    assert explained.coop_env_config().observe_partner_velocity is False
+    explained_oracle = WrenchPPOConfig(
+        task="docking",
+        partner_mode="oracle",
+        docking_observe_partner_velocity=False,
+    )
+    assert explained_oracle.env_obs_size == _DOCKING_OBS_ORACLE_NOVEL
+    explained_predicted = WrenchPPOConfig(
+        task="docking", use_bijepa=True, docking_observe_partner_velocity=False
+    )
+    assert explained_predicted.policy_input_size == (
+        _DOCKING_OBS_NONE_NOVEL + explained_predicted.latent_dim
+    )
     with pytest.raises(ValueError, match="obs_delay_steps"):
         WrenchPPOConfig(task="docking", obs_delay_steps=99)
-    # The cube path stays closed to the delay (the task is unchanged).
+    # The cube path stays closed to both docking-only switches.
     with pytest.raises(ValueError, match="coop tasks"):
         WrenchPPOConfig(task="cube", obs_delay_steps=2)
+    with pytest.raises(ValueError, match="only defined for --task docking"):
+        WrenchPPOConfig(task="cartpole", docking_observe_partner_velocity=False)
 
 
 def test_docking_parses_from_the_cli() -> None:
@@ -84,6 +120,23 @@ def test_docking_parses_from_the_cli() -> None:
     cfg = parse_args(["--task", "docking", "--backend", "cpu", "--obs-delay-steps", "3"])
     assert (cfg.task, cfg.backend, cfg.obs_delay_steps) == ("docking", "cpu", 3)
     assert cfg.coop_env_config().obs_delay_steps == 3
+    # The bool field generates the BooleanOptionalAction pair; the `--no-` spelling hides the
+    # partner velocity and reaches the env config.
+    help_text = build_parser().format_help()
+    assert "--docking-observe-partner-velocity" in help_text
+    assert "--no-docking-observe-partner-velocity" in help_text
+    assert cfg.docking_observe_partner_velocity is True
+    hidden = parse_args(
+        ["--task", "docking", "--backend", "cpu", "--no-docking-observe-partner-velocity"]
+    )
+    assert hidden.docking_observe_partner_velocity is False
+    assert hidden.env_obs_size == _DOCKING_OBS_NONE_NOVEL
+    assert hidden.coop_env_config().observe_partner_velocity is False
+    hidden_cfg, hidden_explicit = parse_args_with_explicit(
+        ["--task", "docking", "--backend", "cpu", "--no-docking-observe-partner-velocity"]
+    )
+    assert "docking_observe_partner_velocity" in hidden_explicit
+    assert hidden_cfg.docking_observe_partner_velocity is False
     explicit_cfg, explicit = parse_args_with_explicit(
         ["--task", "docking", "--backend", "cpu", "--partner-mode", "oracle"]
     )
@@ -132,6 +185,32 @@ def test_checkpoint_payload_round_trip_for_docking() -> None:
         "action_size": oracle_cfg.action_size,
     }
     assert check_checkpoint_compat(oracle_payload, "oracle") == ("oracle", 0)
+    # The no-velocity variant round-trips its 11-wide layout through the payload.
+    hidden_cfg = WrenchPPOConfig(task="docking", docking_observe_partner_velocity=False)
+    hidden_payload = {
+        "config": dataclasses.asdict(hidden_cfg),
+        "obs_size": hidden_cfg.obs_size,
+        "partner_mode": hidden_cfg.partner_mode,
+        "input_mode": hidden_cfg.input_mode,
+        "policy_input_size": hidden_cfg.policy_input_size,
+        "action_size": hidden_cfg.action_size,
+    }
+    saved_hidden = config_from_payload(hidden_payload)
+    assert saved_hidden.docking_observe_partner_velocity is False
+    assert saved_hidden.env_obs_size == _DOCKING_OBS_NONE_NOVEL
+    assert saved_hidden.coop_env_config().observe_partner_velocity is False
+    assert check_checkpoint_compat(hidden_payload, "none") == ("none", 0)
+    # Old checkpoints predate the field: the default keeps the original 13-wide layout.
+    legacy_payload = {
+        **payload,
+        "config": {
+            key: value
+            for key, value in payload["config"].items()
+            if key != "docking_observe_partner_velocity"
+        },
+    }
+    assert config_from_payload(legacy_payload).docking_observe_partner_velocity is True
+    assert check_checkpoint_compat(legacy_payload, "none") == ("none", 0)
     # Re-judging a `none` checkpoint as `oracle` is refused (the policy input differs).
     with pytest.raises(ValueError, match="input_mode"):
         check_checkpoint_compat(payload, "oracle")
@@ -244,4 +323,37 @@ def test_run_trains_docking_with_bijepa_and_round_trips_predicted(tmp_path) -> N
     assert payload["config"]["obs_delay_steps"] == 2
     assert payload.get("bijepa") is not None
     assert check_checkpoint_compat(payload, "predicted") == ("none", cfg.latent_dim)
+    assert payload["eval"]["success_rate"] >= 0.0
+
+
+def test_run_trains_docking_without_partner_velocity(tmp_path) -> None:
+    """The no-velocity layout trains end to end and its checkpoint rebuilds the 11-wide env."""
+    pytest.importorskip("torch")
+    from callosum.experiments.cube_wrench.train import (
+        check_checkpoint_compat,
+        config_from_payload,
+        load_checkpoint,
+        run,
+    )
+    from callosum.experiments.docking.env import DockingBatchGPU
+
+    cfg = _smoke_config(
+        tmp_path,
+        docking_observe_partner_velocity=False,
+        exp_name="docking_smoke_novel",
+    )
+    run_dir = run(cfg)
+    payload = load_checkpoint(run_dir / "latest.pt")
+    assert payload["config"]["docking_observe_partner_velocity"] is False
+    assert payload["obs_size"] == _DOCKING_OBS_NONE_NOVEL
+    assert payload["policy_input_size"] == _DOCKING_OBS_NONE_NOVEL
+    assert check_checkpoint_compat(payload, "none") == ("none", 0)
+    # This is the evaluator's path: the env is built from the checkpoint's config.
+    saved = config_from_payload(payload)
+    env = DockingBatchGPU(1, config=saved.coop_env_config(), device="cpu")
+    try:
+        assert env.obs_dim == _DOCKING_OBS_NONE_NOVEL
+        assert env.config.observe_partner_velocity is False
+    finally:
+        env.close()
     assert payload["eval"]["success_rate"] >= 0.0

@@ -20,7 +20,8 @@ Observation of ONE agent, in field order (`DockingObservationSpec.fields`):
 
 * own `p` (2) and own `v` (2);
 * own berth one-hot (4) -- the ship knows its own target;
-* partner `p` (2) and partner `v` (2) -- the partner's CURRENT motion, never its berth;
+* partner `p` (2) and, when it is observed, partner `v` (2) -- the partner's CURRENT motion,
+  never its berth;
 * `time_fraction` (1) -- the fraction of the episode budget already used;
 
 width 13 under `partner_mode="none"`. Under `partner_mode="oracle"` the partner block is
@@ -28,6 +29,14 @@ appended (width 6): the partner berth one-hot (4) and the partner APPLIED action
 privileged upper bound of the `none`/`oracle` ablation. The trainer's `predicted` arm is
 `partner_mode="none"` plus the Bi-JEPA latent, so the env is never built with a partner block
 there.
+
+`observe_partner_velocity=False` is the no-velocity variant of the docking iteration: the
+2-wide partner velocity block is dropped, so the agent sees only the partner's POSITION (width
+11 under `none`, 17 under `oracle`). The K=2 sweep of the original 13/19 layout came out
+reactively sufficient exactly because one frame exposed the partner's heading; hiding `v`
+leaves the intent to the privileged berth (`oracle`) or to the agent's own observation history
+(the Bi-JEPA `predicted` arm, which needs `history_len > 1` to recover it from positions over
+time). `DockingConfig.observe_partner_velocity` is the run-level switch.
 
 Success (terminal): both ships are within `POSITION_TOLERANCE` of their OWN berth AND at most
 `VELOCITY_TOLERANCE` fast on the SAME step. Failure (terminal): the ships collide (distance
@@ -125,7 +134,9 @@ class DockingObservationSpec:
     Attributes:
         name: Task name, matching the `--task` value (`"docking"`).
         own_fields: The agent's own block (own `p`, own `v`, own berth one-hot), in order.
-        partner_fields: The partner's position/velocity block, visible in every mode.
+        partner_position_fields: The partner's position block, visible in every mode.
+        partner_velocity_fields: The partner's velocity block; present only when the partner
+            velocity is observed (`observe_partner_velocity=True`).
         time_field: The shared time-budget field, appended after the partner block.
         partner_privileged_fields: The `oracle`-only partner block (partner berth one-hot and
             the partner's APPLIED action), appended last.
@@ -133,23 +144,38 @@ class DockingObservationSpec:
 
     name: str
     own_fields: tuple[str, ...]
-    partner_fields: tuple[str, ...]
+    partner_position_fields: tuple[str, ...]
+    partner_velocity_fields: tuple[str, ...]
     time_field: str
     partner_privileged_fields: tuple[str, ...] = ()
 
-    def fields(self, partner_mode: str) -> tuple[str, ...]:
-        """The full ordered field names of one agent's observation under `partner_mode`."""
+    def fields(self, partner_mode: str, observe_partner_velocity: bool = True) -> tuple[str, ...]:
+        """The full ordered field names of one agent's observation under `partner_mode`.
+
+        Args:
+            partner_mode: `"none"` or `"oracle"`.
+            observe_partner_velocity: Include the partner velocity block; `False` omits it
+                (the no-velocity variant of the docking observation).
+        """
         validate_partner_mode(partner_mode)
         privileged = self.partner_privileged_fields if partner_mode == "oracle" else ()
-        return self.own_fields + self.partner_fields + (self.time_field,) + privileged
+        partner = self.partner_position_fields + (
+            self.partner_velocity_fields if observe_partner_velocity else ()
+        )
+        return self.own_fields + partner + (self.time_field,) + privileged
 
-    def size(self, partner_mode: str) -> int:
+    def size(self, partner_mode: str, observe_partner_velocity: bool = True) -> int:
         """Width of one agent's flat observation under `partner_mode`."""
-        return len(self.fields(partner_mode))
+        return len(self.fields(partner_mode, observe_partner_velocity=observe_partner_velocity))
 
-    def index(self, partner_mode: str, field_name: str) -> int:
+    def index(
+        self,
+        partner_mode: str,
+        field_name: str,
+        observe_partner_velocity: bool = True,
+    ) -> int:
         """Column index of `field_name` under `partner_mode` (ValueError when absent)."""
-        fields = self.fields(partner_mode)
+        fields = self.fields(partner_mode, observe_partner_velocity=observe_partner_velocity)
         try:
             return fields.index(field_name)
         except ValueError as exc:
@@ -186,11 +212,13 @@ PARTNER_ACTION_FIELDS = tuple(f"partner_action_{index}" for index in range(ACTIO
 DOCKING_SPEC = DockingObservationSpec(
     name="docking",
     own_fields=OWN_POSITION_FIELDS + OWN_VELOCITY_FIELDS + OWN_BERTH_FIELDS,
-    partner_fields=PARTNER_POSITION_FIELDS + PARTNER_VELOCITY_FIELDS,
+    partner_position_fields=PARTNER_POSITION_FIELDS,
+    partner_velocity_fields=PARTNER_VELOCITY_FIELDS,
     time_field=TIME_FIELD,
     partner_privileged_fields=PARTNER_BERTH_FIELDS + PARTNER_ACTION_FIELDS,
 )
-"""The observation layout of `Docking-v0`: 13 fields under `none`, 19 under `oracle`."""
+"""The observation layout of `Docking-v0`: 13 fields under `none`, 19 under `oracle`; 11/17
+when `observe_partner_velocity=False` hides the partner velocity block."""
 
 BERTH_POSITIONS: tuple[tuple[float, float], ...] = tuple(
     (
@@ -207,19 +235,24 @@ The values are rounded to 12 decimals, so the axis berths are exactly `(0.38, 0)
 """
 
 
-def obs_fields(partner_mode: str) -> tuple[str, ...]:
+def obs_fields(partner_mode: str, observe_partner_velocity: bool = True) -> tuple[str, ...]:
     """Full ordered field names of one agent's observation under `partner_mode`."""
-    return DOCKING_SPEC.fields(partner_mode)
+    return DOCKING_SPEC.fields(partner_mode, observe_partner_velocity=observe_partner_velocity)
 
 
-def obs_size(partner_mode: str) -> int:
-    """Width of one agent's flat observation under `partner_mode` (13 or 19)."""
-    return DOCKING_SPEC.size(partner_mode)
+def obs_size(partner_mode: str, observe_partner_velocity: bool = True) -> int:
+    """Width of one agent's flat observation under `partner_mode`.
+
+    13/19 fields with the partner velocity observed (the original layout), 11/17 without it.
+    """
+    return DOCKING_SPEC.size(partner_mode, observe_partner_velocity=observe_partner_velocity)
 
 
-def obs_index(partner_mode: str, field_name: str) -> int:
+def obs_index(partner_mode: str, field_name: str, observe_partner_velocity: bool = True) -> int:
     """Column index of `field_name` in the `partner_mode` observation layout."""
-    return DOCKING_SPEC.index(partner_mode, field_name)
+    return DOCKING_SPEC.index(
+        partner_mode, field_name, observe_partner_velocity=observe_partner_velocity
+    )
 
 
 # --- validators ---------------------------------------------------------------------------
@@ -318,7 +351,10 @@ def berth_one_hot(index: int) -> tuple[float, ...]:
 
 
 def build_observation(
-    values: dict[str, Sequence[float] | float], agent: str, partner_mode: str
+    values: dict[str, Sequence[float] | float],
+    agent: str,
+    partner_mode: str,
+    observe_partner_velocity: bool = True,
 ) -> np.ndarray:
     """Build one agent's flat observation from role-tagged `values` (pure numpy).
 
@@ -329,14 +365,21 @@ def build_observation(
     Args:
         values: Role-tagged facts: `{agent}_p` (2), `{agent}_v` (2), `{agent}_berth` (the
             `N_BERTHS` one-hot), `{agent}_action` (2, the APPLIED action) and `time_fraction`.
+            The partner's `v` key is read only when `observe_partner_velocity=True`.
         agent: `"left"` or `"right"` -- whose observation this is.
-        partner_mode: `"none"` (13 fields) or `"oracle"` (19 fields).
+        partner_mode: `"none"` or `"oracle"`.
+        observe_partner_velocity: Include the partner velocity block (`True`, the 13/19-wide
+            original layout) or omit it (`False`, the 11/17-wide no-velocity variant).
 
     Returns:
-        `np.float32` vector of width `obs_size(partner_mode)`, in `obs_fields` order.
+        `np.float32` vector of width `obs_size(partner_mode, observe_partner_velocity=...)`, in
+        `obs_fields` order.
 
     Raises:
-        ValueError: for an unknown agent/partner mode or a missing values key.
+        KeyError: for a missing values key (including the partner velocity while it is
+            observed).
+        ValueError: for an unknown agent/partner mode, or an assembled vector that does not
+            match the layout width.
     """
     validate_agent(agent)
     validate_partner_mode(partner_mode)
@@ -346,16 +389,18 @@ def build_observation(
         *values[f"{agent}_v"],
         *values[f"{agent}_berth"],
         *values[f"{partner}_p"],
-        *values[f"{partner}_v"],
-        values[TIME_FIELD],
     ]
+    if observe_partner_velocity:
+        vector += [*values[f"{partner}_v"]]
+    vector.append(values[TIME_FIELD])
     if partner_mode == "oracle":
         vector += [*values[f"{partner}_berth"], *values[f"{partner}_action"]]
     observation = np.asarray(vector, dtype=np.float32)
-    if observation.size != obs_size(partner_mode):
+    expected = obs_size(partner_mode, observe_partner_velocity=observe_partner_velocity)
+    if observation.size != expected:
         raise ValueError(
             f"assembled a {observation.size}-wide observation, but the {partner_mode!r} layout "
-            f"is {obs_size(partner_mode)} wide"
+            f"is {expected} wide"
         )
     return observation
 

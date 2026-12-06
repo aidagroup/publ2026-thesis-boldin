@@ -60,6 +60,15 @@ def predicted_checkpoint(tmp_path_factory) -> tuple[str, dict]:
     return _train_checkpoint(tmp_path_factory.mktemp("docking_eval_bj"), use_bijepa=True)
 
 
+@pytest.fixture(scope="module")
+def novel_checkpoint(tmp_path_factory) -> tuple[str, dict]:
+    """A no-partner-velocity docking checkpoint (11-wide env observation, 2 updates, CPU)."""
+    return _train_checkpoint(
+        tmp_path_factory.mktemp("docking_eval_novel"),
+        docking_observe_partner_velocity=False,
+    )
+
+
 def test_eval_writes_the_coop_mirroring_json(none_checkpoint, tmp_path) -> None:
     """The JSON carries the ablation/task fields and the held-out seed convention."""
     checkpoint, payload = none_checkpoint
@@ -88,6 +97,7 @@ def test_eval_writes_the_coop_mirroring_json(none_checkpoint, tmp_path) -> None:
     assert report["input_mode"] == "none"
     assert report["partner_mode"] == "none"
     assert report["obs_delay_steps"] == 2
+    assert report["observe_partner_velocity"] is True
     assert report["episodes"] == 4
     assert report["successes"] + report["failures"] == 4
     assert 0.0 <= report["success_rate"] <= 1.0
@@ -139,6 +149,38 @@ def test_eval_infers_the_predicted_input_mode(predicted_checkpoint, tmp_path) ->
     assert report["partner_mode"] == "none"
     assert report["latent_dim"] == payload["latent_dim"]
     assert report["policy_input_size"] == 13 + payload["latent_dim"]
+
+
+def test_eval_reads_the_no_velocity_layout_from_the_checkpoint(novel_checkpoint, tmp_path) -> None:
+    """The 11-wide no-velocity checkpoint is evaluated with the layout it was trained on."""
+    checkpoint, payload = novel_checkpoint
+    out = tmp_path / "novel.json"
+    assert (
+        docking_eval.main(
+            [
+                "--checkpoint",
+                checkpoint,
+                "--input-mode",
+                "none",
+                "--episodes",
+                "3",
+                "--num-envs",
+                "2",
+                "--device",
+                "cpu",
+                "--out",
+                str(out),
+            ]
+        )
+        == 0
+    )
+    report = json.loads(out.read_text())
+    assert payload["config"]["docking_observe_partner_velocity"] is False
+    assert report["task"] == "docking"
+    assert report["observe_partner_velocity"] is False
+    assert report["obs_delay_steps"] == 0
+    assert report["policy_input_size"] == 11
+    assert report["successes"] + report["failures"] == 3
 
 
 def test_eval_rejects_a_wrong_input_mode_and_a_non_docking_checkpoint(

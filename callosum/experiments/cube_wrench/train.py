@@ -865,16 +865,23 @@ def check_checkpoint_compat(payload: dict, input_mode: str) -> tuple[str, int]:
     # The toss-catch hidden-partner variant (`TossConfig.occlusion="partner"`) shrinks the env
     # observation, so the width recorded in the checkpoint must be checked against the SAME
     # occlusion layout the run was trained under (old checkpoints have no key -> "none").
-    occlusion = str((payload.get("config") or {}).get("occlusion", "none"))
-    expected_obs = task_obs_size(task, env_mode, occlusion)
-    saved_task = (payload.get("config") or {}).get("task")
+    # The docking no-velocity variant (`docking_observe_partner_velocity=False`) does the same
+    # through the partner velocity block (old checkpoints have no key -> True, 13/19).
+    saved_config = payload.get("config") or {}
+    occlusion = str(saved_config.get("occlusion", "none"))
+    observe_partner_velocity = bool(saved_config.get("docking_observe_partner_velocity", True))
+    expected_obs = task_obs_size(task, env_mode, occlusion, observe_partner_velocity)
+    saved_task = saved_config.get("task")
     if saved_task is not None and saved_task != task:  # pragma: no cover - defensive
         raise ValueError(f"checkpoint records task={saved_task!r} but its config says {task!r}")
     saved_obs = payload.get("obs_size")
     if saved_obs is not None and int(saved_obs) != expected_obs:
+        layout = f"partner_mode {env_mode!r} with occlusion {occlusion!r}"
+        if task == "docking":
+            layout += f" and docking_observe_partner_velocity={observe_partner_velocity}"
         raise ValueError(
-            f"checkpoint policies take observations of width {saved_obs} but partner_mode "
-            f"{env_mode!r} with occlusion {occlusion!r} observations are {expected_obs} wide"
+            f"checkpoint policies take observations of width {saved_obs} but {layout} "
+            f"observations are {expected_obs} wide"
         )
     has_bijepa = payload.get("bijepa") is not None
     if input_mode == "predicted":

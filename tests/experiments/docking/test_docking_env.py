@@ -176,6 +176,102 @@ def test_observation_matches_the_pure_reference_layout() -> None:
     np.testing.assert_allclose(left_row[17:19].numpy(), commands["right"][0].numpy(), atol=0)
 
 
+@pytest.mark.parametrize("observe_partner_velocity", [True, False])
+@pytest.mark.parametrize("partner_mode", ["none", "oracle"])
+def test_observation_matches_the_pure_reference_for_both_velocity_variants(
+    partner_mode: str, observe_partner_velocity: bool
+) -> None:
+    """The env tensor equals `logic.build_observation` under the same velocity switch."""
+    env = _env(
+        2,
+        partner_mode=partner_mode,
+        seed=7,
+        observe_partner_velocity=observe_partner_velocity,
+    )
+
+    def reference(role: str, row: int, applied: dict[str, torch.Tensor]) -> np.ndarray:
+        state = env.state()
+        values = {f"{agent}_p": state["positions"][agent][row].tolist() for agent in AGENT_KEYS}
+        for agent in AGENT_KEYS:
+            values[f"{agent}_v"] = state["velocities"][agent][row].tolist()
+            values[f"{agent}_berth"] = berth_one_hot(int(state["berths"][agent][row]))
+            values[f"{agent}_action"] = applied[agent][row].tolist()
+        values["time_fraction"] = float(state["steps"][row]) / env.config.max_control_steps
+        return build_observation(
+            values,
+            role,
+            env.partner_mode,
+            observe_partner_velocity=env.config.observe_partner_velocity,
+        )
+
+    reset_obs = env.reset(seed=7)
+    assert reset_obs["left"].shape == (2, env.obs_dim)
+    applied = {key: torch.zeros((2, 2)) for key in AGENT_KEYS}  # no action before the first step
+    for row in range(2):
+        for role in AGENT_KEYS:
+            np.testing.assert_allclose(
+                reset_obs[role][row].numpy(), reference(role, row, applied), atol=1e-6
+            )
+    commands = {
+        "left": torch.tensor([[0.5, -0.25], [0.1, 0.2]]),
+        "right": torch.tensor([[-0.3, 0.4], [0.0, -0.5]]),
+    }
+    result = env.step(commands)
+    for row in range(2):
+        for role in AGENT_KEYS:
+            np.testing.assert_allclose(
+                result.obs[role][row].numpy(), reference(role, row, commands), atol=1e-6
+            )
+    env.close()
+
+
+def test_no_velocity_observation_ignores_the_partner_velocity() -> None:
+    """Changing ONLY the partner velocity moves no column when its block is hidden."""
+    positions = {"left": torch.tensor([[0.9, 0.0]]), "right": torch.tensor([[0.0, 0.9]])}
+    moved_velocity = torch.tensor([[0.7, -0.2]])
+
+    def observations(
+        observe_partner_velocity: bool, partner_velocity: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        # The private assembly is the only way to read the observation of a placed state
+        # without stepping (a step would move the positions by `dt * v`).
+        env = _env(1, seed=3, observe_partner_velocity=observe_partner_velocity)
+        env.reset(seed=3)
+        env.set_world_state(positions, {"left": torch.zeros(1, 2), "right": partner_velocity})
+        result = env._build_observations()
+        env.close()
+        return result
+
+    hidden_still = observations(False, torch.zeros(1, 2))
+    hidden_moved = observations(False, moved_velocity)
+    # Only the LEFT agent observes the moved ship as its partner: the right agent's own
+    # velocity block always contains its own motion, so it is not a leak.
+    assert torch.equal(hidden_still["left"], hidden_moved["left"])
+    # The original layout does see the difference (the leak the variant removes).
+    visible_still = observations(True, torch.zeros(1, 2))
+    visible_moved = observations(True, moved_velocity)
+    assert not torch.equal(visible_still["left"], visible_moved["left"])
+
+
+@pytest.mark.parametrize("partner_mode", ["none", "oracle"])
+def test_no_velocity_layout_widths(partner_mode: str) -> None:
+    """The config flag shrinks both layouts by exactly the 2-wide partner velocity block."""
+    env = _env(2, partner_mode=partner_mode, observe_partner_velocity=False)
+    assert env.obs_dim == obs_size(partner_mode, observe_partner_velocity=False)
+    assert (
+        env.obs_dim
+        == {  # 13/19 -> 11/17
+            "none": 11,
+            "oracle": 17,
+        }[partner_mode]
+    )
+    observed = env.reset(seed=1)
+    for key in AGENT_KEYS:
+        assert observed[key].shape == (2, env.obs_dim)
+        assert observed[key].dtype == torch.float32
+    env.close()
+
+
 def test_same_seed_replays_the_same_episodes() -> None:
     """Two instances of the same seed/config produce identical observations and states."""
     first = _env(3, seed=11)
