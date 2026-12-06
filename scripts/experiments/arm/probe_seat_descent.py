@@ -76,7 +76,7 @@ class _SeatTrace:
         cube = env.cube.pose.p.cpu().numpy()
         home = env.body_init_pos.cpu().numpy()
         qpos = env._arm_qpos(0).cpu().numpy()
-        cmd = runtime.cmd.q[0].cpu().numpy()
+        cmd = np.asarray(runtime.cmd.q[0])
         for index, selection in enumerate(selections):
             name = _HOLDER_NAME.get(int(selection), "?")
             if name not in _SEAT_STAGES:
