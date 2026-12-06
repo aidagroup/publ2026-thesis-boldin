@@ -278,16 +278,21 @@ def test_flip_macro_holds_the_cube_through_the_flip() -> None:
         ]
 
 
-def test_holder_lower_is_the_two_leg_seat() -> None:
-    """`lower` seats the held cube at home: un-roll the wrist to a horizontal
-    clamp by the DOWN-sweeping sign first, then the live-relative press-and-drag
-    (see `skills_runtime` seat legs)."""
+def test_holder_lower_is_the_three_leg_seat() -> None:
+    """`lower` seats the held cube at home: first lower the vertical clamp onto the
+    table (the wrist-roll servo stalls on the hanging cube's load), then un-roll the
+    wrist by the DOWN-sweeping sign, then the live-relative press-and-drag home (see
+    `skills_runtime` seat legs)."""
     from callosum.experiments.arm.skills_runtime import Sequence
 
     runtime = SkillsRuntime(1)
     macro = runtime._holder_primitive("lower")
     assert isinstance(macro, Sequence)
-    assert [child.name for child in macro.children] == ["seat unroll", "seat descend"]
+    assert [child.name for child in macro.children] == [
+        "seat lower",
+        "seat unroll",
+        "seat descend",
+    ]
 
 
 # --- useless-action classifier ---------------------------------------------------------------
