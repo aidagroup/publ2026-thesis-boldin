@@ -729,22 +729,14 @@ class SkillsRuntime:
                 settle=SETTLE_STEPS,
             )
         if name == "lower":
-            # Three legs (see `_plan_seat_lower`/`_plan_seat_unroll`/
-            # `_plan_seat_descend`): first lower the VERTICAL clamp onto the table
-            # (the wrist-roll servo stalls on the hanging cube's load), then un-roll
-            # the wrist by the DOWN-SWEEPING sign (the table carries the cube), then
-            # the live-relative press-and-drag home with the horizontal clamp.
+            # Two legs (see `_plan_seat_unroll`/`_plan_seat_descend`): un-roll the
+            # wrist by the DOWN-SWEEPING sign first (restoring the horizontal,
+            # XY-dragging equator clamp), THEN the live-relative descent that
+            # presses the cube onto the table and drags it home.
             return Sequence(
                 n,
                 name,
                 [
-                    lambda: TrackPath(
-                        n,
-                        "seat lower",
-                        lambda envs: self._plan_seat_lower(envs),
-                        settle=SETTLE_STEPS,
-                        speed_scale=SEAT_SPEED,
-                    ),
                     lambda: TrackPath(
                         n,
                         "seat unroll",
@@ -1118,35 +1110,6 @@ class SkillsRuntime:
         q = self.cmd.q[0][envs].copy()
         q[:, -1] -= self._roll_delta[envs]
         return q[:, None, :], np.ones(len(envs), dtype=bool)
-
-    def _plan_seat_lower(self, envs: np.ndarray):
-        """Seat leg 0: lower the VERTICAL clamp until the cube touches the table.
-
-        The unroll leg rotates the wrist under the clamped cube's load and, while the cube
-        hangs, the wrist-roll servo stalls on that load (measured with
-        `scripts/experiments/arm/probe_seat_descent.py --watch-env`: the command is the
-        horizontal pose but the joint creeps ~0.024 rad per 100 substeps). Putting the cube on
-        the table FIRST removes the hanging load, so the following unroll only has to rotate it
-        against table friction and the press/drag leg finishes. The XY stays live (no drag yet);
-        the Z goal is the same live-relative press as `_plan_seat_descend`.
-        """
-        view = self._require_view()
-        if view.cube_home is None:
-            return self._plan_vertical(0, envs, -LIFT_HEIGHT)
-        q = self.cmd.q[0][envs]
-        tcp, finger, open_axis = self._tool_world(0, q, envs)
-        home = view.cube_home[envs]
-        cube = view.cube_pos[envs]
-        goal = tcp.copy()
-        goal[:, 2] = tcp[:, 2] + (home[:, 2] - cube[:, 2]) - SEAT_PRESS
-        paths, ok = self._plan_path_world(
-            0, envs, goal, finger, open_axis, angle_tol=SEAT_ANGLE_TOL
-        )
-        if not ok.all():
-            vpaths, vok = self._plan_vertical(0, envs, -LIFT_HEIGHT)
-            paths = np.where(ok[:, None, None], paths, vpaths)
-            ok = ok | vok
-        return paths, ok
 
     def _plan_seat_descend(self, envs: np.ndarray):
         """Seat leg 2: the live-relative press-and-drag with the horizontal clamp.
