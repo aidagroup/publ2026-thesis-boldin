@@ -44,11 +44,18 @@ _SEAT_STAGES = ("flip90:done", "flip180:done", "lower", "release", "retreat")
 
 
 class _SeatTrace:
-    """Records one snapshot per env and stage, patched into `_after_simulation_step`."""
+    """Records one snapshot per env and stage, patched into `_after_simulation_step`.
 
-    def __init__(self, base_env) -> None:
+    With `watch_env` set, the wrist command and the measured wrist of that env are printed on
+    every substep of the `lower`/`release` stages, so a replanned (jumping) command can be told
+    apart from a single command that the servo cannot follow.
+    """
+
+    def __init__(self, base_env, watch_env: int | None = None) -> None:
         """Patch the env hook and keep the base env for the joint/cube reads."""
         self.base = base_env
+        self.watch_env = watch_env
+        self.step = 0
         self.rows: dict[tuple[int, str], dict[str, float | bool]] = {}
         self._orig = type(base_env)._after_simulation_step
         trace = self
@@ -77,8 +84,16 @@ class _SeatTrace:
         home = env.body_init_pos.cpu().numpy()
         qpos = env._arm_qpos(0).cpu().numpy()
         cmd = np.asarray(runtime.cmd.q[0])
+        self.step += 1
         for index, selection in enumerate(selections):
             name = _HOLDER_NAME.get(int(selection), "?")
+            if self.watch_env is not None and index == self.watch_env:
+                if name in ("lower", "release"):
+                    print(
+                        f"watch t={self.step:>4} {name:>8} wrist={qpos[index, _WRIST_JOINT]:>7.3f} "
+                        f"cmd={cmd[index, _WRIST_JOINT]:>7.3f} z={cube[index, 2] * 100:>6.2f} "
+                        f"held={bool(_HOLD_MIN < qpos[index, NUM_ARM_JOINTS] / GRIPPER_MAX_OPENING <= _HOLD_MAX)}"
+                    )
             if name not in _SEAT_STAGES:
                 continue
             key = (index, name)
@@ -124,6 +139,9 @@ def _extra_flags(parser) -> None:
     parser.add_argument("--decisions", type=int, default=320, help="Decision budget.")
     parser.add_argument("--max-episode-decisions", type=int, default=200)
     parser.add_argument("--no-inject", action="store_true", help="Disable grasp/slip injection.")
+    parser.add_argument(
+        "--watch-env", type=int, default=None, help="Print the wrist trace of this env."
+    )
 
 
 def main() -> None:
@@ -148,7 +166,7 @@ def main() -> None:
         builder = SkillsObsBuilder.from_env_obs(base.get_obs(unflattened=True), obs, "oracle", uids)
         n = base.num_envs
         conductors = [SkillsConductor() for _ in range(n)]
-        trace = _SeatTrace(base)
+        trace = _SeatTrace(base, watch_env=args.watch_env)
         try:
             for _ in range(args.decisions):
                 inputs = builder(obs, infos)
