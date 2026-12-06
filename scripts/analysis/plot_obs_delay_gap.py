@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         axis.set_ylim(0.0, 1.02)
         axis.set_xticks(sorted({int(delay) for delay in task_rows}))
         axis.grid(alpha=0.3)
-    axes[0][0].legend(loc="lower left", fontsize=9)
+    axes[0][0].legend(loc="upper right", fontsize=9)
     figure.tight_layout()
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
