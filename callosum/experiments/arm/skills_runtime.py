@@ -1114,31 +1114,27 @@ class SkillsRuntime:
     def _plan_seat_descend(self, envs: np.ndarray):
         """Seat leg 2: the live-relative press-and-drag with the horizontal clamp.
 
-        The goal orientation is the HORIZONTAL grasp pose (`_holder_directions`), not the
-        current tool orientation. Leg 1 un-rolls the wrist towards horizontal and the loaded
-        servo can lag behind the command; planning the descent from the current (still
-        vertical) tool then re-commands the rolled pose and pins the wrist at +90 deg, so the
-        press never happens and the release drops a hanging cube (measured by
-        `scripts/experiments/arm/probe_seat_descent.py`). Targeting the horizontal pose keeps
-        the descend rotating the wrist while it presses, so a lagging un-roll still finishes.
-        The Z goal is LIVE-RELATIVE: the TCP descends by exactly the cube's live height error
-        plus `SEAT_PRESS`, so the commanded press matches however far the cube hangs; the XY
-        goal is home plus the `drag_overshoot` (the leg doubles as the final drag-home).
-        Whatever height the loaded descent stalls at, the release then lets a nearly-seated
-        cube drop the last bit quasi-statically.
+        The orientation is whatever leg 1 reached (horizontal pads straddle the
+        cube's equator, so the descent both presses it onto the table and DRAGS it
+        -- a vertical-jaw drag has no horizontal grip and the cube just slides off
+        the pad). The Z goal is LIVE-RELATIVE: the TCP descends by exactly the
+        cube's live height error plus `SEAT_PRESS`, so the commanded press matches
+        however far the cube hangs from the TCP; the XY goal is home plus the
+        `drag_overshoot` (the leg doubles as the final drag-home). Whatever height
+        the loaded descent stalls at, the release then lets a nearly-seated cube
+        drop the last bit quasi-statically.
         """
         view = self._require_view()
         if view.cube_home is None:
             return self._plan_vertical(0, envs, -LIFT_HEIGHT)
         q = self.cmd.q[0][envs]
-        tcp, _, _ = self._tool_world(0, q, envs)
-        _, grasp_finger, _, grasp_open = self._holder_directions(envs)
+        tcp, finger, open_axis = self._tool_world(0, q, envs)
         home = view.cube_home[envs]
         cube = view.cube_pos[envs]
         goal = tcp.copy()
         goal[:, :2] = home[:, :2] + drag_overshoot(home[:, :2], cube[:, :2])
         goal[:, 2] = tcp[:, 2] + (home[:, 2] - cube[:, 2]) - SEAT_PRESS
-        paths, ok = self._plan_path_world(0, envs, goal, grasp_finger, grasp_open)
+        paths, ok = self._plan_path_world(0, envs, goal, finger, open_axis)
         if not ok.all():
             # The seat is a forgiving drag, not a precision pose: at the workspace edge the
             # strict orientation tolerance can make the whole Cartesian path infeasible, and the
@@ -1146,7 +1142,7 @@ class SkillsRuntime:
             # release drops it). Retry the failing environments with the looser seat tolerance
             # before giving up.
             relaxed, ok_relaxed = self._plan_path_world(
-                0, envs, goal, grasp_finger, grasp_open, angle_tol=SEAT_ANGLE_TOL
+                0, envs, goal, finger, open_axis, angle_tol=SEAT_ANGLE_TOL
             )
             take = ~ok & ok_relaxed
             paths[take] = relaxed[take]
