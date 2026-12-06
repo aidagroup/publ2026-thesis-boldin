@@ -272,5 +272,8 @@ results_toss_bc/
 # Hidden-partner occlusion eval JSONs
 results_occ2/
 
+# Hidden-partner OccludedToss-v0 eval JSONs (E1, 2026-12-06)
+results_coop_occl/
+
 # Local gh CLI cache
 .gh-cache/

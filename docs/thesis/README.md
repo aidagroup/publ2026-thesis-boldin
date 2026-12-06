@@ -10,6 +10,7 @@
 | [03 – Метод: Bi-JEPA + MARL](03-method-bijepa.md) | Формулировка, архитектура, решения A–E, стадийность |
 | [04 – Дизайн экспериментов](04-experiment-design.md) | Skill-level эксперимент (основной), ablation none/oracle/predicted, метрики; joint-level (вторичная линия), бейзлайны |
 | [05 – Стек и окружение](05-stack-environment.md) | ManiSkill/TorchRL/BenchMARL/V-JEPA/LeRobot, железо |
+| [06 – Постановка задачи, начальные условия и схема валидации](06-formalization.md) | Формальная постановка задачи, начальные условия, метрики и критерии валидации |
 
 Инженерный сетап и деплой на сервер: [`../setup.md`](../setup.md).
 Пошаговое ТЗ для кодера (по нему пишется код): [`../implementation-plan.md`](../implementation-plan.md).

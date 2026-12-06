@@ -294,3 +294,50 @@ GPU даёт 10–50× и позволяет параллельные симул
 - [x] Проба достижимости `scripts/experiments/arm/probe_holder_reach.py`: 0.60 → 0.89 → (с клампом) ~1.0 по 100 envs.
 - [~] R-гейт: 0.50 → 0.70 (trace6, seed 0, 10 envs, 320 решений; провалы: недосаженный куб + смахивание при retreat). trace7 (медленный retreat) — на проверке.
 - [ ] Полный план R U R' U' и демо — не начаты (бюджет времени).
+
+## План отчёта НИР: E1–E3 (утверждён 2026-12-06)
+
+**Цель:** отчёт, доказывающий, что работа имеет смысл. Три независимых аргумента + честные ограничения; предзащита 2026-12-14.
+
+### Аргументы
+1. **Неаддитивность** — одна рука ~0, пара >> 0 (E2).
+2. **Ценность партнёрского знания** — `oracle > none` под приватной случайностью (`gap +0.13`, harsh, 2/3 сидов) (E3).
+3. **Bi-JEPA под скрытым партнёром** — `predicted` закрывает часть `oracle−none`, иначе латент информативен (probe), ограничение зафиксировано (G3) (E1).
+
+### Артефакты
+- `docs/research-report.md` — итоговый отчёт (рус., markdown): постановка → метод → E1–E3 → таблицы/графики → вывод + ограничения.
+- `docs/results-occluded-toss.md` — E1; `docs/results-coop-suite.md` — E2; `docs/results-wrench-cube.md` — E3.
+- Графики — `docs/figures/` (или рядом с результатами в `results_*`).
+
+### Шаги
+1. **Подготовка пода (после пересоздания).** SSH работает на `194.68.245.220:22046` (проверено 2026-12-06). Контейнер пуст: `git clone -b step/2.4-wrench-cube https://github.com/aidagroup/publ2026-thesis-boldin.git /root/callosum`, затем `bash scripts/ops/setup_server.sh --smoke`, затем `uv pip install --python /root/.callosum/venv/bin/python mujoco-warp==4.0.1` (если setup не поставил), `scripts/ops/pod_job.sh install`.
+2. **E1 OccludedToss** (флагман): `--task toss --occlusion partner --backend warp --device cuda`; none/oracle/predicted × seeds 0,1,2; 250 updates (1024 env, rollout 64); predicted = `--partner-mode none --use-bijepa`. Eval: `python -m callosum.experiments.coop_tasks.eval --checkpoint runs/<name>/latest.pt --input-mode <mode> --backend warp --episodes 128 --seed <base> --out results_coop/<name>_base<base>.json`, базы 0/1e6/2e6. Сводка: `scripts/analysis/summarize_coop.py`.
+3. **E2 Неаддитивность:** smoke-контроллеры `oracle` vs `only-left`/`rotator-only` по cube/cartpole/pendulum/toss (`scripts/experiments/*/smoke_*.py`), свести в таблицу.
+4. **E3 Куб:** добрать недостающие ячейки (`harsh predicted`, seeds 0–2), eval 128×3 по всем ячейкам, кривые (`plot_wrench_curves.py`), сводка (`summarize_wrench_gpu.py`).
+5. **Отчёт:** `docs/research-report.md` — 3 таблицы, ≥2 графика, ограничения, команды воспроизведения.
+6. **Проверка:** локально `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -q`; все числа — только GPU-под.
+
+### Гейты
+- E1: `oracle−none > 0` (иначе усилить occlusion/рандомизацию); `predicted−none` измерен; probe > chance.
+- E2: каждая задача one-agent ≤ 0.1, пара ≥ 0.7.
+- E3: все ячейки 3×3, gap, кривые.
+- Отчёт: 3 таблицы, ≥2 графика, ограничения, воспроизводимые команды.
+
+### Риски / открыто
+- `predicted` не обгонит `none` → честный негативный результат (G3), отчёт с probe + ограничением.
+- Под пересоздаётся: repo/venv на контейнерном диске теряются (volume `/workspace` жив) — повторный clone+setup.
+- Бюджет E1: 250 vs 500 апдейтов — по первым кривым.
+
+### Статус 2026-12-06 (все агенты закончили)
+- T1–T5 `completed`. Под: `provision` упал только на Vulkan (ManiSkill не нужен для MuJoCo),
+  `provision2` поставил `mujoco 4.0.1` + `mujoco-warp 4.0.1`, warp CUDA OK (A40).
+- **E2:** неаддитивность — one-agent 0.000, пара 0.900–1.000 на четырёх задачах.
+- **E3:** финальные чекпоинты — default none 1.000 / oracle 0.991 / predicted 0.931;
+  harsh none 0.991 / oracle 0.969 / predicted 0.923; gap `oracle−none` = −0.009 / −0.023.
+  Прежний «+0.13 на harsh» — артефакт промежуточных чекпоинтов, **отозван**.
+- **E1:** none 0.994 / oracle 0.986 / predicted 0.985; gap −0.0078 / −0.0087; probe R² 0.79,
+  eff. rank 24.2/32 — латент информативен, но задаче реактивно не нужен.
+- **Отчёт:** `docs/Болдин-Илюхин Иван Трифонович_Отчёт НИР_3 сем.docx` (18 с.) + PDF;
+  `docs/research-report.md` синхронизирован.
+- **Открыто:** поля «Направление подготовки» / «Направленность (профиль)» на титуле;
+  при желании — более жёсткий hidden-режим для положительного результата Bi-JEPA.

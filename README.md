@@ -153,6 +153,7 @@ toss (после фикса правила передач) **0.966** / 0.923 / 0
 
 - Обзор литературы и позиционирование новизны → [`docs/thesis/02-related-work.md`](docs/thesis/02-related-work.md)
 - Метод: формулировка Bi-JEPA + MARL-постановка → [`docs/thesis/03-method-bijepa.md`](docs/thesis/03-method-bijepa.md)
+- Постановка задачи, начальные условия и схема валидации (формальная постановка + метрики и критерии) → [`docs/thesis/06-formalization.md`](docs/thesis/06-formalization.md)
 
 ## Практическая часть
 
