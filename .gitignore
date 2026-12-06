@@ -281,3 +281,8 @@ results_coop_occl/
 # Observation-delay and Docking-v0 evaluation JSONs (server artifacts)
 results_obsdelay/
 results_docking/
+
+# Report figure artifacts (only the delay-sweep figure is referenced by the markdown docs;
+# the rest are embedded in the НИР DOCX and are build artifacts)
+docs/figures/*
+!docs/figures/fig_obs_delay.png

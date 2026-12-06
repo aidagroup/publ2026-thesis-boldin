@@ -121,8 +121,8 @@ bash scripts/experiments/cube_wrench/run_obs_delay_sweep.sh summary
 # стыковка (оба варианта)
 KS="2" bash scripts/experiments/docking/run_docking_grid.sh all
 KS="2" bash scripts/experiments/docking/run_docking_novel_grid.sh all
-# руки
-LD_LIBRARY_PATH=/root/.callosum/vklib \
-  VK_ICD_FILENAMES=/root/.callosum/mesa/share/vulkan/icd.d/lvp_icd.x86_64.json \
-  python scripts/experiments/arm/probe_seat_descent.py --num-envs 10 --decisions 320
+# руки (обёртка сама выставляет Vulkan/lavapipe)
+bash scripts/experiments/arm/run_gate.sh gate 10 320   # текущий R-гейт
+bash scripts/experiments/arm/run_gate.sh seat 10 320   # диагностика seat
+bash scripts/experiments/arm/run_gate.sh plan "R U R' U'" 600
 ```
