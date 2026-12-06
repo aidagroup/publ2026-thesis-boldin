@@ -23,7 +23,7 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")  # headless: the pod has no display
-import matplotlib.pyplot as plt  # noqa: E402  (after the backend selection)
+import matplotlib.pyplot as plt  # after the backend selection
 
 MODES = ("none", "oracle", "predicted")
 _STYLES = {
