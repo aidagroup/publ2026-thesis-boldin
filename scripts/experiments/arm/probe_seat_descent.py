@@ -30,8 +30,13 @@ from callosum.experiments.arm.skills_conductor import SkillsConductor
 from callosum.experiments.arm.skills_config import FaceTurnSkillsConfig
 from callosum.experiments.arm.skills_obs import INFO_PLAN_INDEX, INFO_SUCCESS
 from callosum.experiments.arm.skills_runtime import _HOLDER_NAME, SkillsRuntime
+from callosum.robots.so101_parallel_gripper import GRIPPER_MAX_OPENING
 
 _WRIST_JOINT = NUM_ARM_JOINTS - 1
+
+_HOLD_MIN = 0.1
+_HOLD_MAX = 0.9
+"""Normalized jaw-opening band that reads as clamping (as in `probe_holder_reach`)."""
 """Index of the holder's wrist-pitch joint: the loaded seat descent stalls against it."""
 
 _SEAT_STAGES = ("flip90:done", "flip180:done", "lower", "release", "retreat")
@@ -81,17 +86,18 @@ class _SeatTrace:
                 "cube_z": float(cube[index, 2]),
                 "drift_cm": 100.0 * float(np.linalg.norm(cube[index, :2] - home[index, :2])),
                 "wrist": float(qpos[index, _WRIST_JOINT]),
-                "held": bool(runtime.held[0][index]) if hasattr(runtime, "held") else False,
+                "held": bool(
+                    _HOLD_MIN < qpos[index, NUM_ARM_JOINTS] / GRIPPER_MAX_OPENING <= _HOLD_MAX
+                ),
             }
 
 
 def _wrist_limits(base) -> tuple[float, float] | None:
     """The holder's wrist-pitch joint limits `(lo, hi)`, when the agent exposes them."""
     try:
-        limits = base.agent.robot.get_qlimits()
-        wrist = limits[0][NUM_ARM_JOINTS - 1] if hasattr(limits, "__len__") else None
-        if wrist is None:
-            return None
+        robot = base.agent.agents[0].robot  # holder; `scene.py` exposes `agent.agents`
+        limits = robot.get_qlimits()
+        wrist = limits[_WRIST_JOINT]
         return float(wrist[0]), float(wrist[1])
     except Exception:  # noqa: BLE001 - a diagnostic must not crash on an env variant
         return None
