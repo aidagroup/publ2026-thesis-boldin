@@ -28,14 +28,16 @@ case "$cmd" in
   gate)
     envs="${1:-10}"
     decisions="${2:-320}"
+    shift 2 || true
     exec "$PY" scripts/experiments/arm/trace_flip_drift.py \
-      --plan-notation R --num-envs "$envs" --decisions "$decisions"
+      --plan-notation R --num-envs "$envs" --decisions "$decisions" "$@"
     ;;
   seat)
     envs="${1:-10}"
     decisions="${2:-320}"
+    shift 2 || true
     exec "$PY" scripts/experiments/arm/probe_seat_descent.py \
-      --plan-notation R --num-envs "$envs" --decisions "$decisions"
+      --plan-notation R --num-envs "$envs" --decisions "$decisions" "$@"
     ;;
   plan)
     notation="${1:-R U R' U'}"

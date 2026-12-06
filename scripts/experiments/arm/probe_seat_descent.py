@@ -87,13 +87,16 @@ class _SeatTrace:
         self.step += 1
         for index, selection in enumerate(selections):
             name = _HOLDER_NAME.get(int(selection), "?")
-            if self.watch_env is not None and index == self.watch_env:
-                if name in ("lower", "release"):
-                    print(
-                        f"watch t={self.step:>4} {name:>8} wrist={qpos[index, _WRIST_JOINT]:>7.3f} "
-                        f"cmd={cmd[index, _WRIST_JOINT]:>7.3f} z={cube[index, 2] * 100:>6.2f} "
-                        f"held={bool(_HOLD_MIN < qpos[index, NUM_ARM_JOINTS] / GRIPPER_MAX_OPENING <= _HOLD_MAX)}"
-                    )
+            if (
+                self.watch_env is not None
+                and index == self.watch_env
+                and name in ("lower", "release")
+            ):
+                print(
+                    f"watch t={self.step:>4} {name:>8} wrist={qpos[index, _WRIST_JOINT]:>7.3f} "
+                    f"cmd={cmd[index, _WRIST_JOINT]:>7.3f} z={cube[index, 2] * 100:>6.2f} "
+                    f"held={bool(_HOLD_MIN < qpos[index, NUM_ARM_JOINTS] / GRIPPER_MAX_OPENING <= _HOLD_MAX)}"
+                )
             if name not in _SEAT_STAGES:
                 continue
             key = (index, name)
