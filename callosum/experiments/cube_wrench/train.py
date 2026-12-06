@@ -1,4 +1,4 @@
-"""IPPO trainer of the reduced two-agent suite: CubeWrench-v0 and the coop tasks.
+"""IPPO trainer of the reduced two-agent suite: CubeWrench-v0, the coop tasks and Docking-v0.
 
 The `--task` flag selects the environment: the default `"cube"` keeps the thesis main line
 (`CubeWrench-v0`, `holder`/`rotator`) bit-for-bit on its original CPU/warp paths, while
@@ -7,7 +7,10 @@ trainer, policies, GAE, checkpoints and Bi-JEPA path -- the env supplies its obs
 width, action width and agent keys (`WrenchPPOConfig.env_obs_size`/`action_size`/
 `agent_keys`), and the coop vectorisation is `callosum.experiments.coop_tasks.vec_env.VecCoopEnv`
 (CPU loop, parity/CI) or, the default when a CUDA device is visible,
-`callosum.experiments.coop_tasks.env_gpu.CoopBatchGPU` (batched `mujoco_warp`).
+`callosum.experiments.coop_tasks.env_gpu.CoopBatchGPU` (batched `mujoco_warp`). `"docking"`
+trains the analytic `Docking-v0` task of the second research line: the same two policies and
+the same `left`/`right` agent keys on `callosum.experiments.docking.env.DockingBatchGPU`, a
+pure-torch batched env with no simulator (CUDA on the pod, CPU for parity checks/CI).
 
 Two independent PPO learners -- one Gaussian actor-critic per agent -- share one
 environment step and one **team** reward, so the coordination has to be learned from the
@@ -1007,14 +1010,20 @@ def run(cfg: WrenchPPOConfig, *, explicit: frozenset[str] | None = None) -> Path
             flush=True,
         )
     else:
-        task_prefix = "wrench" if cfg.task == "cube" else f"coop_{cfg.task}"
+        if cfg.task == "cube":
+            task_prefix = "wrench"
+        elif cfg.task == "docking":
+            task_prefix = "docking"
+        else:
+            task_prefix = f"coop_{cfg.task}"
         run_name = cfg.exp_name or f"{task_prefix}_{cfg.input_mode}_s{cfg.seed}_{int(time.time())}"
         run_dir = Path(cfg.runs_dir) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Backend selection is task-based: the cube keeps its original CPU/warp paths (the
-    # environment variant follows the run's randomisation preset) and the coop suite uses the
-    # same two backends (the warp one is its CLI default, `ppo_config.default_backend`).
+    # environment variant follows the run's randomisation preset), the coop suite uses the same
+    # two backends (the warp one is its CLI default, `ppo_config.default_backend`) and the
+    # analytic docking task uses ONE pure-torch backend whose device the flag selects.
     if cfg.task == "cube":
         env_config = cfg.env_config()
         if cfg.backend == "warp":
@@ -1044,6 +1053,35 @@ def run(cfg: WrenchPPOConfig, *, explicit: frozenset[str] | None = None) -> Path
             eval_vec = VecWrenchCube(
                 cfg.eval_envs, cfg.partner_mode, config=env_config, seed=cfg.seed + 1_000_003
             )
+    elif cfg.task == "docking":
+        # `Docking-v0` is pure torch: there is no separate CPU/GUI backend, so `--backend` only
+        # selects the device (`warp` -> `--device cuda`, the pod path; `cpu` -> the CPU for
+        # parity checks, CI and the short 2-env smokes). The same env code and the same results
+        # run on both, so a checkpoint is device-independent.
+        from callosum.experiments.docking.env import DockingBatchGPU
+
+        env_config = cfg.coop_env_config()
+        device = cfg.device if cfg.backend == "warp" else "cpu"
+        if cfg.backend != "warp":
+            print(
+                "note: docking runs the same analytic torch env on the CPU; the pod path is "
+                "--backend warp --device cuda (CPU is for parity checks, CI and short smokes).",
+                flush=True,
+            )
+        train_vec = DockingBatchGPU(
+            cfg.num_envs,
+            partner_mode=cfg.partner_mode,
+            config=env_config,
+            seed=cfg.seed,
+            device=device,
+        )
+        eval_vec = DockingBatchGPU(
+            cfg.eval_envs,
+            partner_mode=cfg.partner_mode,
+            config=env_config,
+            seed=cfg.seed + 1_000_003,
+            device=device,
+        )
     else:
         env_config = cfg.coop_env_config()
         if cfg.backend == "warp":
@@ -1195,7 +1233,12 @@ def train(
 
     if hasattr(train_vec, "software_versions"):
         print(f"env software: {train_vec.software_versions()}", flush=True)
-    env_label = "CubeWrench-v0" if cfg.task == "cube" else f"coop:{cfg.task}"
+    if cfg.task == "cube":
+        env_label = "CubeWrench-v0"
+    elif cfg.task == "docking":
+        env_label = "Docking-v0"
+    else:
+        env_label = f"coop:{cfg.task}"
     print(
         f"run {run_dir} | {env_label} | input_mode {cfg.input_mode} (env partner_mode "
         f"{cfg.partner_mode}, occlusion {cfg.occlusion}) | backend {cfg.backend} | "

@@ -67,7 +67,7 @@ from callosum.experiments.cube_wrench.train import (
     make_policies,
 )
 
-_COOP_TASKS = tuple(task for task in TASKS if task != "cube")
+_COOP_TASKS = tuple(task for task in TASKS if task not in ("cube", "docking"))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

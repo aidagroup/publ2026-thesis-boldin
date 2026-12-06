@@ -674,7 +674,7 @@ def test_wrench_ppo_config_is_task_aware() -> None:
         task_obs_size,
     )
 
-    assert TASKS == ("cube", "cartpole", "pendulum", "toss")
+    assert TASKS == ("cube", "cartpole", "pendulum", "toss", "docking")
     assert WrenchPPOConfig().task == "cube"
     assert WrenchPPOConfig().agent_keys == ("holder", "rotator")
     assert WrenchPPOConfig().action_size == 6

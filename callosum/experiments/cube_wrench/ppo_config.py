@@ -1,12 +1,14 @@
 """Config and CLI of the continuous-wrench IPPO trainer (PLAN.md steps 2 and 3, `wrench_ppo`).
 
-The reduced models (`CubeWrench-v0` and, via `--task`, the two-agent coop suite of
-`callosum.experiments.coop_tasks`) are CPU-only MuJoCo, so their trainer is a small CPU-side IPPO: two
-independent Gaussian policies on one shared team reward, a Python-loop vectorisation of the
-single-instance env, clipped PPO updates, TensorBoard logs, greedy evaluation and
-`latest.pt` checkpoints with `--resume`. `task` selects the environment and therefore its
-observation width, action width and agent keys; `"cube"` is the default and keeps the
-original path unchanged.
+The reduced models (`CubeWrench-v0`, the two-agent coop suite of
+`callosum.experiments.coop_tasks` and the analytic `Docking-v0` of
+`callosum.experiments.docking`) share this trainer, so their config is one dataclass. The cube is
+CPU-only MuJoCo; the coop suite is MuJoCo on the CPU or `mujoco_warp` on the GPU; docking is pure
+torch and runs on either. The trainer itself is two independent Gaussian policies on one shared
+team reward, a Python-loop vectorisation of the single-instance env (or the batched backend),
+clipped PPO updates, TensorBoard logs, greedy evaluation and `latest.pt` checkpoints with
+`--resume`. `task` selects the environment and therefore its observation width, action width and
+agent keys; `"cube"` is the default and keeps the original path unchanged.
 
 Step 3 adds the `predicted` ablation arm on top of the env's `none`/`oracle` partner
 visibility: with `use_bijepa=True` the env stays at `partner_mode="none"` (no privileged
@@ -16,10 +18,11 @@ instead of 26/35. The Bi-JEPA module itself is trained by an auxiliary latent lo
 `callosum.experiments.cube_wrench.train`; its hyperparameters are flattened into this dataclass (one
 CLI flag each) because the shared argparse helper only supports scalar fields.
 
-This module is pure stdlib on purpose (same rule as `callosum.experiments.cube_wrench.config` and
-`callosum.experiments.cube_wrench.logic`): the config must import and validate on macOS/CI, where the
-sandbox extra (mujoco) is absent, so every trainer flag is testable without the simulator.
-Torch is imported only by `callosum.experiments.cube_wrench.train`.
+This module is deliberately free of simulator and torch imports (same rule as
+`callosum.experiments.cube_wrench.config` and `callosum.experiments.cube_wrench.logic`): the
+config must import and validate on macOS/CI, where the sandbox extra (mujoco) is absent and torch
+may be missing, so every trainer flag is testable without the simulator. Torch is imported only
+by `callosum.experiments.cube_wrench.train`.
 
 The field groups follow the plan's step-2/3 description: the run identity, the environment /
 rollout shape, the Bi-JEPA block, the PPO hyperparameters, and the logging / evaluation /
@@ -90,17 +93,30 @@ from callosum.experiments.cube_wrench.logic import (
     obs_size,
     validate_partner_mode,
 )
+from callosum.experiments.docking.config import DockingConfig, docking_config
+from callosum.experiments.docking.logic import ACTION_DIM as DOCKING_ACTION_DIM
+from callosum.experiments.docking.logic import (
+    AGENT_KEYS as DOCKING_AGENT_KEYS,
+)
+from callosum.experiments.docking.logic import (
+    obs_size as docking_obs_size,
+)
 
-TASKS = ("cube",) + COOP_TASKS
-"""Environments of a run: the default `CubeWrench-v0` (`"cube"`, the unchanged path) or one
-of the reduced two-agent coop tasks (`"cartpole"`, `"pendulum"`, `"toss"`).
+TASKS = ("cube",) + COOP_TASKS + ("docking",)
+"""Environments of a run: the default `CubeWrench-v0` (`"cube"`, the unchanged path), one of
+the reduced two-agent coop tasks (`"cartpole"`, `"pendulum"`, `"toss"`) or the analytic
+two-agent `Docking-v0` (`"docking"`, pure torch, no MuJoCo).
 
 The coop suite has the same two backends as the cube: the batched GPU `mujoco_warp` backend
 (`callosum.experiments.coop_tasks.env_gpu.CoopBatchGPU`, the DEFAULT on a CUDA host) and the
 CPU `callosum.experiments.coop_tasks.vec_env.VecCoopEnv` loop (parity checks, CI, macOS unit
-tests). `default_backend()`/`parse_args` resolve the `"auto"` backend of a run: the cube keeps
-its historical CPU default, a coop task picks `"warp"` when a CUDA device is visible and falls
-back to `"cpu"` otherwise (with a warning). The cube keeps its original backend selection."""
+tests). `Docking-v0` is simulator-free: its only backend is the batched
+`callosum.experiments.docking.env.DockingBatchGPU`, which runs on CUDA (`--backend warp
+--device cuda`) and on the CPU (`--backend cpu`) with the same code and the same results.
+`default_backend()`/`parse_args` resolve the `"auto"` backend of a run: the cube keeps its
+historical CPU default, a coop task picks `"warp"` when a CUDA device is visible and falls
+back to `"cpu"` otherwise (with a warning), and docking picks `"warp"` on a CUDA host too (its
+`--backend` spelling only selects the device). The cube keeps its original backend selection."""
 
 INPUT_MODES = ("none", "oracle", "predicted")
 """Policy-input modes: the env's partner visibility (`none`, `oracle`) plus the Bi-JEPA
@@ -131,9 +147,11 @@ def cuda_visible() -> bool:
 def default_backend(task: str) -> str:
     """The backend a run of `task` uses when `--backend` is not given.
 
-    The cube keeps its historical CPU default (the old path is unchanged); the coop suite
-    defaults to the batched GPU backend, because the pod's CPU quota makes CPU training of the
-    suite hours instead of minutes (`--backend cpu` remains for parity checks and CI).
+    The cube keeps its historical CPU default (the old path is unchanged); the coop suite and
+    `Docking-v0` default to the GPU backend, because the pod's CPU quota makes CPU training of
+    the coop suite hours instead of minutes and the analytic docking env is GPU-friendly by
+    construction (`--backend cpu` remains for parity checks, CI and short smokes; for docking it
+    only selects the CPU device, the env code is the same).
     """
     if task == "cube":
         return "cpu"
@@ -161,13 +179,15 @@ def task_obs_size(task: str, partner_mode: str, occlusion: str = "none") -> int:
 
     Single place the trainer, the checkpoint-compatibility check and the evaluators ask for
     a task's observation width (the cube via `_wrench_logic.obs_size`, the coop tasks via
-    `_coop_logic.obs_size`), so a task and its width cannot drift apart.
+    `_coop_logic.obs_size`, docking via `docking.logic.obs_size`), so a task and its width
+    cannot drift apart.
 
     Args:
         task: One of `TASKS`.
         partner_mode: `"none"` or `"oracle"`.
-        occlusion: `"none"` or `"partner"` (the toss-catch hidden-partner variant); the cube
-            has no occlusion variant, so only `"none"` is accepted for it.
+        occlusion: `"none"` or `"partner"` (the toss-catch hidden-partner variant); the cube has
+            no occlusion variant and docking has no per-agent shared fields, so only `"none"`
+            is accepted for them.
 
     Returns:
         The flat observation width.
@@ -181,18 +201,30 @@ def task_obs_size(task: str, partner_mode: str, occlusion: str = "none") -> int:
         if occlusion != "none":
             raise ValueError(f"the cube task has no occlusion variant, got occlusion={occlusion!r}")
         return obs_size(partner_mode)
+    if task == "docking":
+        if occlusion != "none":
+            raise ValueError(
+                "the docking task has no occlusion variant (its observation hides the partner "
+                f"berth by design), got occlusion={occlusion!r}"
+            )
+        return docking_obs_size(partner_mode)
     return coop_obs_size(task, partner_mode, occlusion=occlusion)
 
 
 def task_action_size(task: str) -> int:
-    """Width of one agent's action of `task` (6 for the cube, 1 or 3 for the coop tasks).
+    """Width of one agent's action of `task` (6 for the cube, 2 for docking, 1/3 for the coop).
 
     The one-sided force tasks (`cartpole`, `pendulum`) have a scalar action; the toss-catch
-    task's paddles take `(dx, dz, dtheta)`, so its width comes from the env spec.
+    task's paddles take `(dx, dz, dtheta)`; a docking ship takes the normalized `(ux, uy)` thrust
+    direction.
     """
     if task not in TASKS:
         raise ValueError(f"task must be one of {TASKS}, got {task!r}")
-    return 6 if task == "cube" else coop_action_size(task)
+    if task == "cube":
+        return 6
+    if task == "docking":
+        return DOCKING_ACTION_DIM
+    return coop_action_size(task)
 
 
 def checkpoint_task(payload: dict) -> str:
@@ -237,17 +269,20 @@ class WrenchPPOConfig:
     # --- Environment / rollout ------------------------------------------------------------
     task: str = "cube"
     """Environment of the run, one of `TASKS`: `"cube"` (CubeWrench-v0, the thesis main line
-    and the default -- the original trainer path, unchanged) or a reduced coop task
-    (`"cartpole"`, `"pendulum"`, `"toss"`, PLAN.md "Two-robot task suite"). The coop tasks use the
-    `callosum.experiments.coop_tasks` harness and the CPU-only vectorisation
-    `callosum.experiments.coop_tasks.vec_env`; their observation width/action width come from the env
-    (`coop_obs_size`/`coop_action_size`), so the Bi-JEPA `predicted` input works unchanged
-    (own observation + latent)."""
+    and the default -- the original trainer path, unchanged), a reduced coop task
+    (`"cartpole"`, `"pendulum"`, `"toss"`, PLAN.md "Two-robot task suite") or the analytic
+    `"docking"` task (Docking-v0, PLAN.md "B. Docking-v0": two point ships, hidden partner
+    berth, pure torch, no MuJoCo). The coop tasks use the `callosum.experiments.coop_tasks`
+    harness and the CPU-only vectorisation `callosum.experiments.coop_tasks.vec_env`; docking
+    uses `callosum.experiments.docking.env.DockingBatchGPU` on the CPU or the GPU. Their
+    observation width/action width come from the env (`coop_obs_size`/`coop_action_size`,
+    `docking.logic.obs_size`), so the Bi-JEPA `predicted` input works unchanged (own
+    observation + latent)."""
     partner_mode: str = "none"
     """Partner-visibility mode of the *env*: "none" (control) or "oracle" (upper bound); it
-    also fixes the env observation width (`obs_size(partner_mode)`: 26 or 35). The third
-    ablation arm, `predicted`, is not an env mode: it is `partner_mode="none"` plus
-    `use_bijepa=True` (see :attr:`input_mode`)."""
+    also fixes the env observation width (the cube: 26 or 35; the coop tasks: see
+    `coop_obs_size`; docking: 13 or 19). The third ablation arm, `predicted`, is not an env
+    mode: it is `partner_mode="none"` plus `use_bijepa=True` (see :attr:`input_mode`)."""
     occlusion: str = "none"
     """Hidden-partner observation variant of the toss-catch task (`PLAN.md` "Hidden-partner
     regime"): `"none"` (default) is the full shared block (the ball and BOTH paddles),
@@ -265,9 +300,10 @@ class WrenchPPOConfig:
     initial observation. `K=0` (default) is the unchanged zero-latency behaviour. The WHOLE
     observation vector is delayed -- including the privileged `oracle` partner block -- so the
     `none`/`oracle`/`predicted` arms share the same sensing latency; the observation width is
-    unchanged, so old checkpoints stay compatible. Only the coop tasks support it: a non-zero
-    value with `task="cube"` is an error (the cube path is unchanged). Must be in
-    `[0, MAX_OBS_DELAY_STEPS]` (`callosum.experiments.coop_tasks.logic`)."""
+    unchanged, so old checkpoints stay compatible. The coop tasks and `Docking-v0` support it
+    (both use the shared `callosum.common.obs_delay.ObservationDelayBuffer` semantics): a
+    non-zero value with `task="cube"` is an error (the cube path is unchanged). Must be in
+    `[0, MAX_OBS_DELAY_STEPS]` (`callosum.common.obs_delay`)."""
     num_envs: int = 128
     """Envs stepped in one Python loop per control step (the plan's training range is
     64-256; the vectorisation is a loop, see `callosum.experiments.cube_wrench.vec_env`)."""
@@ -283,10 +319,11 @@ class WrenchPPOConfig:
     otherwise, see `default_backend`). The policy/checkpoint format is backend-independent, so
     a checkpoint trained on one backend evaluates on the other."""
     randomization: str = "default"
-    """Episode-randomness preset of the environment (`"default"` or `"harsh"`), see
+    """Episode-randomness preset of the cube environment (`"default"` or `"harsh"`), see
     `callosum.experiments.cube_wrench.config.RANDOMIZATION_PRESETS`. It is part of the checkpoint's
     config, so the evaluator rebuilds the env with the same preset as the run; only the
-    private-randomness ranges differ between the presets."""
+    private-randomness ranges differ between the presets. The coop suite and `Docking-v0` carry
+    their fixed randomness in their task configs at this step, so they accept only `"default"`."""
 
     # --- Bi-JEPA (`predicted` input mode) ---------------------------------------------------
     use_bijepa: bool = False
@@ -374,11 +411,11 @@ class WrenchPPOConfig:
             raise ValueError(
                 f"randomization must be one of {RANDOMIZATION_PRESETS}, got {self.randomization!r}"
             )
-        # The coop suite's private randomisation is part of its task configs at this step
-        # (no `default`/`harsh` presets yet).
+        # The coop suite's/docking's private randomisation is part of their task configs at
+        # this step (no `default`/`harsh` presets yet).
         if self.task != "cube" and self.randomization != "default":
             raise ValueError(
-                "the coop tasks do not have randomisation presets yet at this step; "
+                "the coop/docking tasks do not have randomisation presets yet at this step; "
                 f"randomization must be 'default', got {self.randomization!r}"
             )
         if self.seed < 0:
@@ -481,14 +518,15 @@ class WrenchPPOConfig:
         """Width of one agent's flat *env* observation for this task and partner mode.
 
         The cube: 28 (`none`) / 45 (`oracle`) fields. The coop tasks: 11/17 (cart-pole) and
-        10/16 (pendulum); see `coop_obs_size`. The policy input under `predicted` appends
-        `latent_dim` to this width.
+        10/16 (pendulum); see `coop_obs_size`. Docking: 13 (`none`) / 19 (`oracle`). The policy
+        input under `predicted` appends `latent_dim` to this width.
         """
         return task_obs_size(self.task, self.partner_mode, self.occlusion)
 
     @property
     def action_size(self) -> int:
-        """Width of one agent's action: 6 (6D wrench) for the cube, 1 for the coop tasks."""
+        """Width of one agent's action: 6 (6D wrench) for the cube, 2 for docking, 1/3 for the
+        coop tasks."""
         return task_action_size(self.task)
 
     @property
@@ -496,10 +534,15 @@ class WrenchPPOConfig:
         """The two agents' dict keys, in the env's action-/observation-space order.
 
         The cube keeps its historical `("holder", "rotator")`; the coop suite uses
-        `("left", "right")` (the one-sided pushers / torque actuators). The trainer indexes
-        its observation and action buffers by this tuple, so the same code drives both.
+        `("left", "right")` (the one-sided pushers / torque actuators) and `Docking-v0` uses the
+        same pair (its two ships). The trainer indexes its observation and action buffers by
+        this tuple, so the same code drives all of them.
         """
-        return CUBE_AGENT_KEYS if self.task == "cube" else COOP_AGENT_KEYS
+        if self.task == "cube":
+            return CUBE_AGENT_KEYS
+        if self.task == "docking":
+            return DOCKING_AGENT_KEYS
+        return COOP_AGENT_KEYS
 
     @property
     def obs_size(self) -> int:
@@ -524,14 +567,20 @@ class WrenchPPOConfig:
         """
         return wrench_cube_config(self.randomization)
 
-    def coop_env_config(self) -> CartPoleConfig | PendulumConfig | TossConfig:
-        """The validated per-task config of a coop run (raises for the cube task).
+    def coop_env_config(self) -> CartPoleConfig | PendulumConfig | TossConfig | DockingConfig:
+        """The validated per-task config of a coop/docking run (raises for the cube task).
 
-        `callosum.experiments.coop_tasks.vec_env` and `callosum/experiments/coop_tasks/eval.py` build their envs from this
-        instance, so a run and its evaluation use the same task parameters.
+        `callosum.experiments.coop_tasks.vec_env`, `callosum/experiments/coop_tasks/eval.py`,
+        `callosum.experiments.docking.env.DockingBatchGPU` and
+        `callosum/experiments/docking/eval.py` build their envs from this instance, so a run and
+        its evaluation use the same task parameters. For `--task docking` the returned config is
+        a `DockingConfig` built by `callosum.experiments.docking.config.docking_config`, which
+        carries the observation delay of the run.
         """
         if self.task == "cube":
-            raise ValueError("coop_env_config() is only defined for the coop tasks")
+            raise ValueError("coop_env_config() is only defined for the coop/docking tasks")
+        if self.task == "docking":
+            return docking_config(obs_delay_steps=self.obs_delay_steps)
         if self.task == "toss":
             return coop_config(
                 self.task, occlusion=self.occlusion, obs_delay_steps=self.obs_delay_steps
@@ -564,8 +613,8 @@ def build_parser() -> argparse.ArgumentParser:
     """An argparse parser with one flag per `WrenchPPOConfig` field (`--field-name`)."""
     return build_dataclass_parser(
         WrenchPPOConfig,
-        "Train two independent Gaussian PPO policies (IPPO) on CubeWrench-v0 or a "
-        "coop task (--task).",
+        "Train two independent Gaussian PPO policies (IPPO) on CubeWrench-v0, a coop task or "
+        "Docking-v0 (--task).",
         choices={
             "task": TASKS,
             "partner_mode": PARTNER_MODES,
