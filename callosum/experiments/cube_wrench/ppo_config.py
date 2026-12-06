@@ -363,6 +363,16 @@ class WrenchPPOConfig:
     (`1` = the current latent only; `K > 1` uses a rolling window, reset at episode ends)."""
     aux_coef: float = 0.1
     """Weight of the Bi-JEPA auxiliary loss added to the trainer's objective each update."""
+    bijepa_freeze_after: int = 0
+    """Stop updating the Bi-JEPA encoder/predictor after this many updates (`predicted` only).
+
+    `0` (the default) keeps the auxiliary training on for the whole run. A positive value
+    trains the module for the first `bijepa_freeze_after` updates and then FREEZES it: the
+    policy keeps consuming the `ẑ_partner` input, but its feature distribution stops drifting,
+    which is the "phase 2: frozen pre-trained encoder" of the method doc and the planned test of
+    whether the non-stationary latent is why `predicted` trails `none`. Irrelevant when
+    `use_bijepa` is false.
+    """
     ema_momentum: float = 0.99
     """EMA momentum of the target encoder (`target <- m * target + (1 - m) * online`)."""
     var_weight: float = 1.0
@@ -509,6 +519,11 @@ class WrenchPPOConfig:
             )
         if self.aux_coef < 0:
             raise ValueError(f"aux_coef must be >= 0, got {self.aux_coef}")
+        if self.bijepa_freeze_after < 0:
+            raise ValueError(
+                f"bijepa_freeze_after must be >= 0 (0 disables freezing), got "
+                f"{self.bijepa_freeze_after}"
+            )
         # Delegates the latent/history/EMA/regulariser validation to the Bi-JEPA config, so an
         # invalid value is rejected here (before the trainer builds the module).
         self.bijepa_config()

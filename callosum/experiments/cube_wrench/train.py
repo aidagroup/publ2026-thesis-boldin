@@ -605,6 +605,19 @@ def probe_predictions(
     return metrics
 
 
+def should_update_bijepa(cfg: WrenchPPOConfig, update: int) -> bool:
+    """Whether the Bi-JEPA auxiliary step runs on the 1-based `update`.
+
+    `bijepa_freeze_after = 0` (the default) keeps the auxiliary training on for the whole run;
+    a positive value trains the encoder/predictor for the first that many updates and freezes
+    them afterwards, while the policy keeps consuming the frozen `ẑ_partner` input. This is the
+    planned test of whether the drifting latent features are why `predicted` trails `none`.
+    """
+    if update < 1:
+        raise ValueError(f"update must be >= 1, got {update}")
+    return cfg.bijepa_freeze_after == 0 or update <= cfg.bijepa_freeze_after
+
+
 def aux_update(
     bijepa: BiJEPA,
     optimizer: torch.optim.Optimizer,
@@ -1170,21 +1183,23 @@ def train(
 ) -> Path:
     """The update loop: rollout on `train_vec`, GAE, per-agent PPO, eval, checkpoint.
 
-    `train_vec` / `eval_vec` are `callosum.experiments.cube_wrench.vec_env.VecWrenchCube` objects; they
-    are typed loosely here so the training function itself does not import the simulator
-    (only `run()` does). Under `predicted` every rollout step also builds the policy input
-    `[own observation, ẑ_partner]` from the own-observation history, and every update takes
-    one Bi-JEPA auxiliary step; the checkpoints then carry the module and its optimizer too.
+      `train_vec` / `eval_vec` are `callosum.experiments.cube_wrench.vec_env.VecWrenchCube` objects; they
+      are typed loosely here so the training function itself does not import the simulator
+      (only `run()` does). Under `predicted` every rollout step also builds the policy input
+      `[own observation, ẑ_partner]` from the own-observation history, and every update takes
+      one Bi-JEPA auxiliary step (`--bijepa-freeze-after N` stops the auxiliary training after
+    N updates and keeps the frozen `ẑ_partner` input); the checkpoints then carry the module
+    and its optimizer too.
 
-    Args:
-        cfg: The run config.
-        run_dir: The run directory (`latest.pt`, `config.json`, TensorBoard events).
-        train_vec: The training vec env (`cfg.num_envs` envs).
-        eval_vec: The smaller vec env of the greedy evaluation (`cfg.eval_envs` envs).
-        resumed: The checkpoint payload to continue, or `None` for a fresh run.
+      Args:
+          cfg: The run config.
+          run_dir: The run directory (`latest.pt`, `config.json`, TensorBoard events).
+          train_vec: The training vec env (`cfg.num_envs` envs).
+          eval_vec: The smaller vec env of the greedy evaluation (`cfg.eval_envs` envs).
+          resumed: The checkpoint payload to continue, or `None` for a fresh run.
 
-    Returns:
-        `run_dir`.
+      Returns:
+          `run_dir`.
     """
     from torch.utils.tensorboard import SummaryWriter
 
@@ -1413,12 +1428,17 @@ def train(
 
         # --- Bi-JEPA auxiliary update (`predicted`) ------------------------------------
         aux_metrics: dict[str, float] = {}
-        if bijepa is not None and bijepa_optimizer is not None and obs_hist_buf is not None:
+        aux_active = (
+            bijepa is not None and bijepa_optimizer is not None and obs_hist_buf is not None
+        )
+        if aux_active and should_update_bijepa(cfg, update):
             hist_a = obs_hist_buf[0].reshape(-1, cfg.history_len, cfg.env_obs_size)
             hist_b = obs_hist_buf[1].reshape(-1, cfg.history_len, cfg.env_obs_size)
             aux_metrics = aux_update(bijepa, bijepa_optimizer, cfg, hist_a, hist_b)
             for tag, value in aux_metrics.items():
                 logger.log(tag, value, global_step)
+        elif aux_active and update == cfg.bijepa_freeze_after + 1:
+            print(f"Bi-JEPA frozen after {cfg.bijepa_freeze_after} updates", flush=True)
 
         # --- Logging, evaluation, checkpoint -------------------------------------------
         if finished_returns:
