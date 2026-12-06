@@ -277,3 +277,7 @@ results_coop_occl/
 
 # Local gh CLI cache
 .gh-cache/
+
+# Observation-delay and Docking-v0 evaluation JSONs (server artifacts)
+results_obsdelay/
+results_docking/
