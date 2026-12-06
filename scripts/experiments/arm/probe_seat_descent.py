@@ -65,18 +65,28 @@ class _SeatTrace:
         type(self.base)._after_simulation_step = self._orig
 
     def _record(self, env) -> None:
-        """Snapshot the cube and the holder wrist for every env entering a seat stage."""
+        """Snapshot the cube and the holder wrist for every env entering a seat stage.
+
+        The first substep of the stage records the entry state (actual and COMMANDED wrist
+        pitch); later substeps update the per-stage `*_last` fields, so a stalled command can be
+        told apart from a command that is never issued.
+        """
         runtime: SkillsRuntime = env._runtime
         selections = runtime.selection[0]
         cube = env.cube.pose.p.cpu().numpy()
         home = env.body_init_pos.cpu().numpy()
         qpos = env._arm_qpos(0).cpu().numpy()
+        cmd = runtime.cmd.q[0].cpu().numpy()
         for index, selection in enumerate(selections):
             name = _HOLDER_NAME.get(int(selection), "?")
             if name not in _SEAT_STAGES:
                 continue
             key = (index, name)
-            if key in self.rows:  # the first substep of the stage only
+            if key in self.rows:
+                row = self.rows[key]
+                row["wrist_last"] = float(qpos[index, _WRIST_JOINT])
+                row["wrist_cmd_last"] = float(cmd[index, _WRIST_JOINT])
+                row["cube_z_last"] = float(cube[index, 2])
                 continue
             self.rows[key] = {
                 "home_x": float(home[index, 0]),
@@ -86,6 +96,10 @@ class _SeatTrace:
                 "cube_z": float(cube[index, 2]),
                 "drift_cm": 100.0 * float(np.linalg.norm(cube[index, :2] - home[index, :2])),
                 "wrist": float(qpos[index, _WRIST_JOINT]),
+                "wrist_cmd": float(cmd[index, _WRIST_JOINT]),
+                "wrist_last": float(qpos[index, _WRIST_JOINT]),
+                "wrist_cmd_last": float(cmd[index, _WRIST_JOINT]),
+                "cube_z_last": float(cube[index, 2]),
                 "roll_delta": float(runtime._roll_delta[index]),
                 "held": bool(
                     _HOLD_MIN < qpos[index, NUM_ARM_JOINTS] / GRIPPER_MAX_OPENING <= _HOLD_MAX
@@ -175,19 +189,20 @@ def main() -> None:
         plan = infos[INFO_PLAN_INDEX].cpu().numpy()
         print(
             f"{'env':>4} {'home_x':>7} {'home_y':>7} {'stage':>12} {'cube_z cm':>10} "
-            f"{'drift cm':>9} {'wrist':>8} {'roll_d':>7} {'to_hi':>7} {'held':>5} "
-            f"{'plan':>4} {'succ':>5}"
+            f"{'drift cm':>9} {'wrist':>8} {'cmd':>8} {'w_last':>8} {'cmd_last':>9} "
+            f"{'z_last':>7} {'roll_d':>7} {'held':>5} {'plan':>4} {'succ':>5}"
         )
         for env_index in range(n):
             for stage in _SEAT_STAGES:
                 row = trace.rows.get((env_index, stage))
                 if row is None:
                     continue
-                to_hi = f"{limits[1] - row['wrist']:.3f}" if limits is not None else "n/a"
                 print(
                     f"{env_index:>4} {row['home_x']:>7.3f} {row['home_y']:>7.3f} {stage:>12} "
                     f"{row['cube_z'] * 100:>10.2f} {row['drift_cm']:>9.2f} {row['wrist']:>8.3f} "
-                    f"{row['roll_delta']:>7.3f} {to_hi:>7} {row['held']!s:>5} "
+                    f"{row['wrist_cmd']:>8.3f} {row['wrist_last']:>8.3f} "
+                    f"{row['wrist_cmd_last']:>9.3f} {row['cube_z_last'] * 100:>7.2f} "
+                    f"{row['roll_delta']:>7.3f} {row['held']!s:>5} "
                     f"{plan[env_index]:>4} {success[env_index]!s:>5}"
                 )
         failed = int((~success).sum())
