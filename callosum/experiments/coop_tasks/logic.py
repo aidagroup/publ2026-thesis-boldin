@@ -55,6 +55,15 @@ Partner keys and the occluded shared keys are always present in `values`; the mo
 alone decide whether they reach the vector, so the "none" leakage rule and the occlusion mask
 are concentrated in one pure function and tested bit-for-bit.
 
+The observation-delay variant (`PLAN.md` "Observation-delay regime") lags the WHOLE
+observation vector of both agents by a deterministic per-run `K` control steps: the
+observation the env returns at step `t` is the one it assembled at step `t - K` (`K = 0` is the
+unchanged behaviour). `ObservationDelayBuffer` below is the pure per-agent ring buffer that
+implements it; `reset` pre-fills it with the initial observation (so the first `K` steps
+return that observation), an auto-reset world refills its history, and the privileged
+`partner_mode="oracle"` block is delayed as well, so all three policy-input modes share the
+same sensing latency.
+
 The action path is testable here too: `delayed_command` is the per-agent latency queue (a
 command becomes the applied one exactly `latency_steps` steps later) and
 `in_start_delay` decides whether the command is currently suppressed. `one_sided_allocation`
@@ -96,6 +105,14 @@ regime. `"partner"` drops the shared fields the PARTNER agent owns (see
 the fields nobody owns (the shared object); the privileged `partner_mode="oracle"` block is
 not masked by it. Only a task with per-agent shared fields (the toss-catch paddles) can
 change under it."""
+
+MAX_OBS_DELAY_STEPS = 8
+"""Maximum observation delay (control steps) of the delay regime (`PLAN.md` regime A).
+
+`K` is one integer per run (both agents). The bound is validated in the pure logic, in the task
+configs and in the trainer config from this single constant; it keeps the delay short against
+the suite's episode budgets, so a delayed observation still leaves the episode informative.
+"""
 
 TIME_FIELD = "time_fraction"
 """Name of the shared time-budget field (fraction of `max_control_steps` already used)."""
@@ -527,6 +544,133 @@ def build_observation(
         for field_name in obs_fields(spec, partner_mode, agent=agent, occlusion=occlusion)
     ]
     return np.asarray(vector, dtype=np.float32)
+
+
+# --- observation delay (PLAN.md "Observation-delay regime") -------------------------------
+
+
+def validate_obs_delay_steps(steps: int) -> int:
+    """Validate an observation delay against `[0, MAX_OBS_DELAY_STEPS]` and return it.
+
+    Like `validate_occlusion`, this validator RETURNS the validated value, so the envs and the
+    batch backend can write the safe assignment
+    `self.obs_delay_steps = validate_obs_delay_steps(config.obs_delay_steps)`.
+
+    Args:
+        steps: The delay `K` in whole control steps.
+
+    Returns:
+        `steps` unchanged, so the caller can store it.
+
+    Raises:
+        ValueError: if `steps` is negative or above `MAX_OBS_DELAY_STEPS`.
+    """
+    if not 0 <= steps <= MAX_OBS_DELAY_STEPS:
+        raise ValueError(
+            f"obs_delay_steps must be in [0, MAX_OBS_DELAY_STEPS={MAX_OBS_DELAY_STEPS}], "
+            f"got {steps}"
+        )
+    return steps
+
+
+class ObservationDelayBuffer:
+    """Deterministic per-agent observation delay of the coop suite (numpy only).
+
+    One ring buffer per agent key (`AGENT_KEYS`), each of capacity `delay_steps + 1`, holding
+    the last `delay_steps + 1` whole observation vectors of that agent. `reset(obs)` fills every
+    slot with the episode's initial observation, so the warm-up padding of the first
+    `delay_steps` `push` calls is exactly that initial observation; `push(obs)` writes the
+    step's observation exactly once and returns the observation from `delay_steps` control
+    steps back (`K = 0` returns the value just pushed, i.e. the unchanged behaviour).
+
+    The delay applies to the WHOLE observation vector, in every partner mode: the privileged
+    `partner_mode="oracle"` block is delayed together with the rest, so `none`, `oracle` and
+    the trainer's `predicted` arm all share the same sensing latency (`oracle` stays the
+    privileged upper bound, built from the same delayed facts). The observation width is
+    unchanged, so checkpoints trained without the delay stay compatible; `final_obs`
+    (bootstrapping / evaluation bookkeeping) is NOT delayed -- the envs pass only the policy
+    input through this buffer.
+
+    Pure numpy (no simulator/torch), like the rest of this module.
+    """
+
+    def __init__(self, delay_steps: int) -> None:
+        """Create an empty (not yet reset) buffer.
+
+        Args:
+            delay_steps: The delay `K` in whole control steps, `0..MAX_OBS_DELAY_STEPS`.
+
+        Raises:
+            ValueError: if `delay_steps` is out of domain.
+        """
+        self._delay_steps = validate_obs_delay_steps(delay_steps)
+        self._slots: dict[str, np.ndarray] = {}
+        self._position = 0
+
+    @property
+    def delay_steps(self) -> int:
+        """The validated delay `K` in whole control steps (`0` = no delay)."""
+        return self._delay_steps
+
+    def reset(self, obs: dict[str, np.ndarray]) -> None:
+        """Start a new episode: fill every slot with the episode's initial observation.
+
+        Args:
+            obs: `{agent: observation}` with exactly `AGENT_KEYS` keys; every vector is copied
+                into all `delay_steps + 1` slots of its agent's ring.
+
+        Raises:
+            ValueError: if the observation dict does not have exactly the `AGENT_KEYS` keys.
+        """
+        self._validate_keys(obs)
+        capacity = self._delay_steps + 1
+        self._slots = {
+            key: np.repeat(np.asarray(obs[key], dtype=np.float32).reshape(1, -1), capacity, axis=0)
+            for key in AGENT_KEYS
+        }
+        self._position = 0
+
+    def push(self, obs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Write this step's observation once and return the one `delay_steps` steps back.
+
+        Args:
+            obs: `{agent: observation}` with exactly `AGENT_KEYS` keys; the observation the
+                env assembled on this control step.
+
+        Returns:
+            `{agent: delayed observation}` -- the vector pushed `delay_steps` control steps
+            ago, or the initial observation while the ring is still warming up.
+
+        Raises:
+            ValueError: if the observation dict does not have exactly the `AGENT_KEYS` keys
+                or a vector's width differs from the one `reset` stored.
+            RuntimeError: if the buffer has not been reset.
+        """
+        if not self._slots:
+            raise RuntimeError("call reset() before push()")
+        self._validate_keys(obs)
+        capacity = self._delay_steps + 1
+        read_position = (self._position - self._delay_steps) % capacity
+        delayed: dict[str, np.ndarray] = {}
+        for key in AGENT_KEYS:
+            vector = np.asarray(obs[key], dtype=np.float32)
+            slots = self._slots[key]
+            if vector.shape != slots.shape[1:]:
+                raise ValueError(
+                    f"observation[{key!r}] has shape {vector.shape}, expected "
+                    f"{slots.shape[1:]} (the width stored at reset)"
+                )
+            slots[self._position] = vector
+            # A copy, so the caller cannot mutate the stored history through the result.
+            delayed[key] = slots[read_position].copy()
+        self._position = (self._position + 1) % capacity
+        return delayed
+
+    @staticmethod
+    def _validate_keys(obs: dict[str, np.ndarray]) -> None:
+        """Raise ValueError unless `obs` has exactly the `AGENT_KEYS` keys."""
+        if set(obs) != set(AGENT_KEYS):
+            raise ValueError(f"observation keys must be exactly {AGENT_KEYS}, got {sorted(obs)}")
 
 
 # --- episode randomisation ---------------------------------------------------------------

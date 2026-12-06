@@ -72,7 +72,11 @@ from callosum.experiments.coop_tasks.config import (
 from callosum.experiments.coop_tasks.logic import (
     AGENT_KEYS as COOP_AGENT_KEYS,
 )
-from callosum.experiments.coop_tasks.logic import OCCLUSION_MODES, validate_occlusion
+from callosum.experiments.coop_tasks.logic import (
+    OCCLUSION_MODES,
+    validate_obs_delay_steps,
+    validate_occlusion,
+)
 from callosum.experiments.cube_wrench.config import (
     RANDOMIZATION_PRESETS,
     WrenchCubeConfig,
@@ -254,6 +258,16 @@ class WrenchPPOConfig:
     `predicted` is `partner_mode="none"` + `use_bijepa=True` + `occlusion="partner"`. The
     cube, cart-pole and pendulum tasks reject it (their shared block has no per-agent
     fields)."""
+    obs_delay_steps: int = 0
+    """Deterministic observation delay `K` in control steps (`PLAN.md` "Observation-delay
+    regime"), one value per run for BOTH agents: at control step `t` the env returns the
+    observation it assembled at step `t - K`, and the first `K` steps after a reset return the
+    initial observation. `K=0` (default) is the unchanged zero-latency behaviour. The WHOLE
+    observation vector is delayed -- including the privileged `oracle` partner block -- so the
+    `none`/`oracle`/`predicted` arms share the same sensing latency; the observation width is
+    unchanged, so old checkpoints stay compatible. Only the coop tasks support it: a non-zero
+    value with `task="cube"` is an error (the cube path is unchanged). Must be in
+    `[0, MAX_OBS_DELAY_STEPS]` (`callosum.experiments.coop_tasks.logic`)."""
     num_envs: int = 128
     """Envs stepped in one Python loop per control step (the plan's training range is
     64-256; the vectorisation is a loop, see `callosum.experiments.cube_wrench.vec_env`)."""
@@ -346,6 +360,13 @@ class WrenchPPOConfig:
                 "occlusion is only defined for --task toss (the other tasks have no "
                 f"per-agent shared fields), got task={self.task!r}, "
                 f"occlusion={self.occlusion!r}"
+            )
+        validate_obs_delay_steps(self.obs_delay_steps)
+        if self.obs_delay_steps != 0 and self.task == "cube":
+            raise ValueError(
+                "obs_delay_steps is only defined for the coop tasks (--task cartpole, "
+                "pendulum or toss): the cube path is unchanged, got "
+                f"task={self.task!r}, obs_delay_steps={self.obs_delay_steps}"
             )
         if self.backend not in BACKENDS:
             raise ValueError(f"backend must be one of {BACKENDS}, got {self.backend!r}")
@@ -512,8 +533,10 @@ class WrenchPPOConfig:
         if self.task == "cube":
             raise ValueError("coop_env_config() is only defined for the coop tasks")
         if self.task == "toss":
-            return coop_config(self.task, occlusion=self.occlusion)
-        return coop_config(self.task)
+            return coop_config(
+                self.task, occlusion=self.occlusion, obs_delay_steps=self.obs_delay_steps
+            )
+        return coop_config(self.task, obs_delay_steps=self.obs_delay_steps)
 
     @property
     def input_mode(self) -> str:

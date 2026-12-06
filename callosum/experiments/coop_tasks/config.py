@@ -43,6 +43,7 @@ from callosum.experiments.coop_tasks.logic import (
     TASK_SPECS,
     obs_size,
     task_spec,
+    validate_obs_delay_steps,
     validate_occlusion,
 )
 
@@ -398,6 +399,16 @@ class CartPoleConfig:
     )
     """The per-episode private randomness (see `CoopRandomization`)."""
 
+    # --- observation delay (PLAN.md "Observation-delay regime") -----------------------------
+    obs_delay_steps: int = 0
+    """Deterministic observation delay `K` in control steps: at control step `t` the env
+    returns the observation it assembled at step `t - K` (both agents, one value per run).
+    The first `K` steps after a reset return the initial observation; `0` (the default) is the
+    unchanged zero-latency behaviour. The WHOLE vector is delayed -- including the privileged
+    `oracle` partner block -- so all policy-input modes share the same sensing latency; the
+    observation width is unchanged, so old checkpoints stay compatible. Must be in
+    `[0, MAX_OBS_DELAY_STEPS]` (`callosum.experiments.coop_tasks.logic`)."""
+
     # --- fallback seed ----------------------------------------------------------------------
     seed: int = 0
     """Seed used when `reset(seed=None)`; each reset without an explicit seed advances it
@@ -430,6 +441,7 @@ class CartPoleConfig:
 
     def __post_init__(self) -> None:
         _validate_common(self)
+        validate_obs_delay_steps(self.obs_delay_steps)
         if not self.rail_limit > 0:
             raise ValueError(f"rail_limit must be > 0, got {self.rail_limit}")
         for name in ("cart_damping", "pole_armature", "pole_damping"):
@@ -548,6 +560,15 @@ class PendulumConfig:
     """The per-episode private randomness (see `CoopRandomization`); for the pendulum the
     perturbation channel is disabled and the hidden physical parameter is the damping."""
 
+    # --- observation delay (PLAN.md "Observation-delay regime") -----------------------------
+    obs_delay_steps: int = 0
+    """Deterministic observation delay `K` in control steps, the same per-run field as on
+    `CartPoleConfig`: the env returns the observation assembled `K` steps earlier (the initial
+    observation during the first `K` steps after a reset), the whole vector including the
+    privileged `oracle` partner block, and the observation width is unchanged. `0` is the
+    unchanged behaviour. Must be in `[0, MAX_OBS_DELAY_STEPS]`
+    (`callosum.experiments.coop_tasks.logic`)."""
+
     # --- fallback seed ----------------------------------------------------------------------
     seed: int = 0
     """Seed used when `reset(seed=None)` (advances by one episode per reset)."""
@@ -579,6 +600,7 @@ class PendulumConfig:
 
     def __post_init__(self) -> None:
         _validate_common(self)
+        validate_obs_delay_steps(self.obs_delay_steps)
         if not 0 < self.hinge_limit <= math.pi:
             raise ValueError(f"hinge_limit must be in (0, pi], got {self.hinge_limit}")
         if not 0 < self.target_amplitude < self.failure_angle < self.hinge_limit:
@@ -776,6 +798,16 @@ class TossConfig:
     The other coop tasks have no per-agent shared fields, so this flag only exists on
     `TossConfig`; the trainer accepts `--occlusion` only for `--task toss`."""
 
+    # --- observation delay (PLAN.md "Observation-delay regime") -----------------------------
+    obs_delay_steps: int = 0
+    """Deterministic observation delay `K` in control steps, the same per-run field as on
+    `CartPoleConfig`: the env returns the observation assembled `K` steps earlier (the initial
+    observation during the first `K` steps after a reset). The WHOLE vector is delayed,
+    including the privileged `oracle` partner block and the occluded layout, so all modes share
+    the same sensing latency; the observation width is unchanged, so the field is independent
+    of `occlusion`. `0` is the unchanged behaviour. Must be in `[0, MAX_OBS_DELAY_STEPS]`
+    (`callosum.experiments.coop_tasks.logic`)."""
+
     # --- derived / identity ---------------------------------------------------------------
     task: str = "toss"
     """Task name (`--task` value)."""
@@ -811,6 +843,7 @@ class TossConfig:
 
     def __post_init__(self) -> None:
         _validate_common(self)
+        validate_obs_delay_steps(self.obs_delay_steps)
         validate_occlusion(self.occlusion)
         if not 0 < self.floor_z < self.pad_min_z:
             raise ValueError(
@@ -886,22 +919,26 @@ TASK_CONFIGS: dict[str, type[CartPoleConfig | PendulumConfig | TossConfig]] = {
 """The config class of each suite task (both share the same public field groups)."""
 
 
-def coop_config(task: str, **overrides: object) -> CartPoleConfig | PendulumConfig | TossConfig:
+def coop_config(
+    task: str, *, obs_delay_steps: int = 0, **overrides: object
+) -> CartPoleConfig | PendulumConfig | TossConfig:
     """Build the config of a suite task.
 
     Args:
         task: One of `TASKS`.
+        obs_delay_steps: The per-run deterministic observation delay `K` in control steps
+            (`0..MAX_OBS_DELAY_STEPS`, both agents); every task config carries the field.
         **overrides: Fields of the task's config dataclass to override.
 
     Returns:
         A validated `CartPoleConfig` or `PendulumConfig`.
 
     Raises:
-        ValueError: if `task` is unknown.
+        ValueError: if `task` is unknown or a field value is out of domain.
     """
     if task not in TASK_CONFIGS:
         raise ValueError(f"task must be one of {TASKS}, got {task!r}")
-    return TASK_CONFIGS[task](**overrides)
+    return TASK_CONFIGS[task](obs_delay_steps=obs_delay_steps, **overrides)
 
 
 def coop_obs_size(task: str, partner_mode: str, occlusion: str = "none") -> int:
@@ -909,7 +946,8 @@ def coop_obs_size(task: str, partner_mode: str, occlusion: str = "none") -> int:
 
     The occlusion variant shrinks the shared block for the toss-catch task (the partner
     paddle's six fields are hidden); the other tasks are unaffected because their shared
-    block has no per-agent fields.
+    block has no per-agent fields. The observation delay (`obs_delay_steps`) only lags the
+    stream, so it never changes the width.
 
     Args:
         task: One of `TASKS`.

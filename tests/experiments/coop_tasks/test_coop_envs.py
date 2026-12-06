@@ -15,6 +15,8 @@ the toss-catch pass/tilt/floor rules, and the `_vec_coop` auto-reset / vec contr
 trainer relies on.
 """
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -187,6 +189,39 @@ def test_seed_determinism_and_reset_friendliness(task: str) -> None:
         assert len(seeds) > 1
     finally:
         env.close()
+
+
+def test_observation_delay_lags_the_observation_stream() -> None:
+    """`K=2` returns the `K=0` observation from two steps earlier (the initial obs in warm-up)."""
+    pytest.importorskip("mujoco")
+    base = coop_config("cartpole")
+    env_zero = _make_env("cartpole", config=replace(base, obs_delay_steps=0))
+    env_delayed = _make_env("cartpole", config=replace(base, obs_delay_steps=2))
+    actions = {
+        "left": np.array([0.35], dtype=np.float32),
+        "right": np.array([-0.25], dtype=np.float32),
+    }
+    stream_zero: list[dict[str, np.ndarray]] = []
+    stream_delayed: list[dict[str, np.ndarray]] = []
+    try:
+        obs_zero, _ = env_zero.reset(seed=17)
+        obs_delayed, _ = env_delayed.reset(seed=17)
+        stream_zero.append(obs_zero)
+        stream_delayed.append(obs_delayed)
+        for _step in range(6):
+            obs_zero, *_ = env_zero.step(actions)
+            obs_delayed, *_ = env_delayed.step(actions)
+            stream_zero.append(obs_zero)
+            stream_delayed.append(obs_delayed)
+    finally:
+        env_zero.close()
+        env_delayed.close()
+    for key in AGENT_KEYS:
+        # `reset` returns the initial observation undelayed.
+        np.testing.assert_array_equal(stream_delayed[0][key], stream_zero[0][key])
+        for step in range(1, len(stream_delayed)):
+            expected = stream_zero[0] if step < 2 else stream_zero[step - 2]
+            np.testing.assert_array_equal(stream_delayed[step][key], expected[key])
 
 
 @pytest.mark.parametrize("task", _ALL_TASKS)

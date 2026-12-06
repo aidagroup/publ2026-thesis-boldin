@@ -414,6 +414,117 @@ def test_gpu_env_auto_reset_contract(task: str) -> None:
         env.close()
 
 
+def test_gpu_observation_delay_matches_the_zero_delay_stream_eager_and_resets() -> None:
+    """`K=2` streams the `K=0` observations two steps back, also across an auto-reset.
+
+    Part 1 (default episode budget, no auto-reset): the delayed stream is the zero-delay
+    stream shifted by K steps, the eager (`use_cuda_graph=False`) env reproduces the captured
+    graph bit-for-bit, and `final_obs` stays undelayed. Part 2 (a tiny budget truncates every
+    world): the auto-reset step returns the new episode's initial observation undelayed, the
+    next K-1 steps keep returning it (warm-up), and only then does the delayed stream catch up
+    with the new episode -- i.e. the finished world's history never leaks into it.
+    """
+    torch = pytest.importorskip("torch")
+    delay = 2
+    base = dataclasses.replace(coop_config("cartpole"), obs_delay_steps=delay)
+
+    def _pair(budget: int):
+        """The K=0 reference and the K=2 env (plus its eager twin) of one episode budget."""
+        config = dataclasses.replace(base, max_control_steps=budget)
+        zero = _gpu_env("cartpole", 2, config=dataclasses.replace(config, obs_delay_steps=0))
+        delayed = _gpu_env("cartpole", 2, config=config)
+        eager = _gpu_env("cartpole", 2, config=config, use_cuda_graph=False)
+        return zero, delayed, eager
+
+    zero, delayed, eager = _pair(coop_config("cartpole").max_control_steps)
+    actions = {
+        role: torch.full(
+            (2, 1), 0.3 if role == "left" else -0.3, dtype=torch.float32, device="cuda"
+        )
+        for role in AGENT_KEYS
+    }
+    try:
+        # `K=0` allocates nothing; the delayed env carries one ring per role.
+        assert zero.obs_delay_steps == 0 and zero._obs_delay == {}
+        assert delayed.obs_delay_steps == delay
+        stream_zero = [zero.reset(seed=9)]
+        stream_delayed = [delayed.reset(seed=9)]
+        eager_reset = eager.reset(seed=9)
+        for role in AGENT_KEYS:
+            assert torch.equal(stream_delayed[0][role], stream_zero[0][role])
+            assert torch.equal(eager_reset[role], stream_delayed[0][role])
+        for _step in range(8):
+            result_zero = zero.step(actions)
+            result_delayed = delayed.step(actions)
+            result_eager = eager.step(actions)
+            stream_zero.append(result_zero.obs)
+            stream_delayed.append(result_delayed.obs)
+            for role in AGENT_KEYS:
+                assert torch.equal(result_eager.obs[role], result_delayed.obs[role]), (
+                    "the eager loop and the CUDA graph must produce the same delayed stream"
+                )
+                # `final_obs` is built from the undelayed state before the delay push.
+                assert torch.equal(result_delayed.final_obs[role], result_zero.final_obs[role])
+        for role in AGENT_KEYS:
+            for step in range(1, len(stream_delayed)):
+                expected = stream_zero[0] if step < delay else stream_zero[step - delay]
+                assert torch.equal(stream_delayed[step][role], expected[role]), (
+                    f"{role} delayed observation at step {step} is not the K=0 observation "
+                    f"from {step - delay}"
+                )
+    finally:
+        zero.close()
+        delayed.close()
+        eager.close()
+
+    zero, delayed, eager = _pair(4)
+    try:
+        zero.reset(seed=3)
+        delayed.reset(seed=3)
+        for _step in range(1, 6):
+            result_zero = zero.step(actions)
+            result_delayed = delayed.step(actions)
+            done = (result_zero.terminated | result_zero.truncated).nonzero(as_tuple=False)
+            if int(done.numel()) == 0:
+                continue
+            # The world auto-reset on this step: the returned observation is the NEW initial
+            # observation of the K=0 reference, not the old episode's delayed observation.
+            done_rows = done.flatten()
+            for role in AGENT_KEYS:
+                assert torch.equal(
+                    result_delayed.obs[role][done_rows], result_zero.obs[role][done_rows]
+                ), "the auto-reset step must return the new initial observation"
+            reset_obs = {role: result_zero.obs[role][done_rows].clone() for role in AGENT_KEYS}
+            # The K steps after the reset keep returning the new initial observation (the
+            # ring warm-up); the first of them is the reference "first new observation".
+            first_new_obs = None
+            for _warmup in range(delay):
+                result_zero = zero.step(actions)
+                result_delayed = delayed.step(actions)
+                if first_new_obs is None:
+                    first_new_obs = {
+                        role: result_zero.obs[role][done_rows].clone() for role in AGENT_KEYS
+                    }
+                for role in AGENT_KEYS:
+                    assert torch.equal(result_delayed.obs[role][done_rows], reset_obs[role]), (
+                        "the warm-up after an auto-reset must return the new initial observation"
+                    )
+            # Then the delayed stream catches up with the NEW episode: the delayed value is the
+            # K=0 observation from the first step after the reset (never the old history).
+            result_delayed = delayed.step(actions)
+            for role in AGENT_KEYS:
+                assert torch.equal(result_delayed.obs[role][done_rows], first_new_obs[role]), (
+                    "the delayed stream must continue with the new episode, not leak the old"
+                )
+            break
+        else:  # pragma: no cover - the tiny budget always truncates within the loop
+            raise AssertionError("the tiny-budget env never auto-reset")
+    finally:
+        zero.close()
+        delayed.close()
+        eager.close()
+
+
 def test_gpu_toss_pass_gate_matches_the_cpu_rule() -> None:
     """The warp pass kernel must reproduce `logic.toss_pass_count` (the exploit sentinel).
 
