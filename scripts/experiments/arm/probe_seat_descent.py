@@ -86,6 +86,7 @@ class _SeatTrace:
                 "cube_z": float(cube[index, 2]),
                 "drift_cm": 100.0 * float(np.linalg.norm(cube[index, :2] - home[index, :2])),
                 "wrist": float(qpos[index, _WRIST_JOINT]),
+                "roll_delta": float(runtime._roll_delta[index]),
                 "held": bool(
                     _HOLD_MIN < qpos[index, NUM_ARM_JOINTS] / GRIPPER_MAX_OPENING <= _HOLD_MAX
                 ),
@@ -99,7 +100,8 @@ def _wrist_limits(base) -> tuple[float, float] | None:
         limits = robot.get_qlimits()
         wrist = limits[_WRIST_JOINT]
         return float(wrist[0]), float(wrist[1])
-    except Exception:  # noqa: BLE001 - a diagnostic must not crash on an env variant
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not crash on an env variant
+        print(f"wrist limits unavailable: {exc!r}")
         return None
 
 
@@ -173,7 +175,8 @@ def main() -> None:
         plan = infos[INFO_PLAN_INDEX].cpu().numpy()
         print(
             f"{'env':>4} {'home_x':>7} {'home_y':>7} {'stage':>12} {'cube_z cm':>10} "
-            f"{'drift cm':>9} {'wrist':>8} {'to_hi':>7} {'held':>5} {'plan':>4} {'succ':>5}"
+            f"{'drift cm':>9} {'wrist':>8} {'roll_d':>7} {'to_hi':>7} {'held':>5} "
+            f"{'plan':>4} {'succ':>5}"
         )
         for env_index in range(n):
             for stage in _SEAT_STAGES:
@@ -184,7 +187,8 @@ def main() -> None:
                 print(
                     f"{env_index:>4} {row['home_x']:>7.3f} {row['home_y']:>7.3f} {stage:>12} "
                     f"{row['cube_z'] * 100:>10.2f} {row['drift_cm']:>9.2f} {row['wrist']:>8.3f} "
-                    f"{to_hi:>7} {row['held']!s:>5} {plan[env_index]:>4} {success[env_index]!s:>5}"
+                    f"{row['roll_delta']:>7.3f} {to_hi:>7} {row['held']!s:>5} "
+                    f"{plan[env_index]:>4} {success[env_index]!s:>5}"
                 )
         failed = int((~success).sum())
         print(
