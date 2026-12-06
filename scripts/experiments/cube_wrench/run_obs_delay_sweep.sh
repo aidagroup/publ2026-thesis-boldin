@@ -52,8 +52,9 @@
 # summary.md; the whole results directory is copied to /workspace/callosum-results/ for
 # persistence.
 #
-# Overrides: JOBS, KS, SEEDS, NUM_ENVS, ROLLOUT, UPDATES_CARTPOLE, UPDATES_TOSS, EVAL_EVERY,
-#            EVAL_EPISODES, EVAL_ENVS, EVAL_EPISODES_HELDOUT, EVAL_BASES, RESULTS, PERSIST, PY.
+# Overrides: JOBS, KS, SEEDS, TASKS, NUM_ENVS, ROLLOUT, UPDATES_CARTPOLE, UPDATES_TOSS,
+#            EVAL_EVERY, EVAL_EPISODES, EVAL_ENVS, EVAL_EPISODES_HELDOUT, EVAL_BASES, RESULTS,
+#            PERSIST, PY.
 set -u
 
 cd /root/callosum
@@ -64,7 +65,10 @@ JOBS="${JOBS:-3}"
 KS="${KS:-0 1 2 3}"
 SEEDS="${SEEDS:-0 1 2}"
 MODES=(none oracle predicted)
-TASKS=(cartpole toss)
+# `TASKS` can be narrowed from the environment (`TASKS=cartpole ...`), e.g. to run one task's
+# missing K cells without retraining the other task's whole grid; the summary always reads
+# every JSON present in the results directory.
+TASKS=(${TASKS:-cartpole toss})
 NUM_ENVS="${NUM_ENVS:-256}"
 ROLLOUT="${ROLLOUT:-64}"
 UPDATES_CARTPOLE="${UPDATES_CARTPOLE:-400}"
