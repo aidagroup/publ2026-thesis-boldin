@@ -1,4 +1,4 @@
-"""IPPO trainer of the reduced two-agent suite: CubeWrench-v0 and the coop tasks.
+"""IPPO trainer of the reduced two-agent suite: CubeWrench-v0, the coop tasks and Docking-v0.
 
 The `--task` flag selects the environment: the default `"cube"` keeps the thesis main line
 (`CubeWrench-v0`, `holder`/`rotator`) bit-for-bit on its original CPU/warp paths, while
@@ -7,7 +7,10 @@ trainer, policies, GAE, checkpoints and Bi-JEPA path -- the env supplies its obs
 width, action width and agent keys (`WrenchPPOConfig.env_obs_size`/`action_size`/
 `agent_keys`), and the coop vectorisation is `callosum.experiments.coop_tasks.vec_env.VecCoopEnv`
 (CPU loop, parity/CI) or, the default when a CUDA device is visible,
-`callosum.experiments.coop_tasks.env_gpu.CoopBatchGPU` (batched `mujoco_warp`).
+`callosum.experiments.coop_tasks.env_gpu.CoopBatchGPU` (batched `mujoco_warp`). `"docking"`
+trains the analytic `Docking-v0` task of the second research line: the same two policies and
+the same `left`/`right` agent keys on `callosum.experiments.docking.env.DockingBatchGPU`, a
+pure-torch batched env with no simulator (CUDA on the pod, CPU for parity checks/CI).
 
 Two independent PPO learners -- one Gaussian actor-critic per agent -- share one
 environment step and one **team** reward, so the coordination has to be learned from the
@@ -602,6 +605,19 @@ def probe_predictions(
     return metrics
 
 
+def should_update_bijepa(cfg: WrenchPPOConfig, update: int) -> bool:
+    """Whether the Bi-JEPA auxiliary step runs on the 1-based `update`.
+
+    `bijepa_freeze_after = 0` (the default) keeps the auxiliary training on for the whole run;
+    a positive value trains the encoder/predictor for the first that many updates and freezes
+    them afterwards, while the policy keeps consuming the frozen `ẑ_partner` input. This is the
+    planned test of whether the drifting latent features are why `predicted` trails `none`.
+    """
+    if update < 1:
+        raise ValueError(f"update must be >= 1, got {update}")
+    return cfg.bijepa_freeze_after == 0 or update <= cfg.bijepa_freeze_after
+
+
 def aux_update(
     bijepa: BiJEPA,
     optimizer: torch.optim.Optimizer,
@@ -862,16 +878,23 @@ def check_checkpoint_compat(payload: dict, input_mode: str) -> tuple[str, int]:
     # The toss-catch hidden-partner variant (`TossConfig.occlusion="partner"`) shrinks the env
     # observation, so the width recorded in the checkpoint must be checked against the SAME
     # occlusion layout the run was trained under (old checkpoints have no key -> "none").
-    occlusion = str((payload.get("config") or {}).get("occlusion", "none"))
-    expected_obs = task_obs_size(task, env_mode, occlusion)
-    saved_task = (payload.get("config") or {}).get("task")
+    # The docking no-velocity variant (`docking_observe_partner_velocity=False`) does the same
+    # through the partner velocity block (old checkpoints have no key -> True, 13/19).
+    saved_config = payload.get("config") or {}
+    occlusion = str(saved_config.get("occlusion", "none"))
+    observe_partner_velocity = bool(saved_config.get("docking_observe_partner_velocity", True))
+    expected_obs = task_obs_size(task, env_mode, occlusion, observe_partner_velocity)
+    saved_task = saved_config.get("task")
     if saved_task is not None and saved_task != task:  # pragma: no cover - defensive
         raise ValueError(f"checkpoint records task={saved_task!r} but its config says {task!r}")
     saved_obs = payload.get("obs_size")
     if saved_obs is not None and int(saved_obs) != expected_obs:
+        layout = f"partner_mode {env_mode!r} with occlusion {occlusion!r}"
+        if task == "docking":
+            layout += f" and docking_observe_partner_velocity={observe_partner_velocity}"
         raise ValueError(
-            f"checkpoint policies take observations of width {saved_obs} but partner_mode "
-            f"{env_mode!r} with occlusion {occlusion!r} observations are {expected_obs} wide"
+            f"checkpoint policies take observations of width {saved_obs} but {layout} "
+            f"observations are {expected_obs} wide"
         )
     has_bijepa = payload.get("bijepa") is not None
     if input_mode == "predicted":
@@ -1007,14 +1030,20 @@ def run(cfg: WrenchPPOConfig, *, explicit: frozenset[str] | None = None) -> Path
             flush=True,
         )
     else:
-        task_prefix = "wrench" if cfg.task == "cube" else f"coop_{cfg.task}"
+        if cfg.task == "cube":
+            task_prefix = "wrench"
+        elif cfg.task == "docking":
+            task_prefix = "docking"
+        else:
+            task_prefix = f"coop_{cfg.task}"
         run_name = cfg.exp_name or f"{task_prefix}_{cfg.input_mode}_s{cfg.seed}_{int(time.time())}"
         run_dir = Path(cfg.runs_dir) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Backend selection is task-based: the cube keeps its original CPU/warp paths (the
-    # environment variant follows the run's randomisation preset) and the coop suite uses the
-    # same two backends (the warp one is its CLI default, `ppo_config.default_backend`).
+    # environment variant follows the run's randomisation preset), the coop suite uses the same
+    # two backends (the warp one is its CLI default, `ppo_config.default_backend`) and the
+    # analytic docking task uses ONE pure-torch backend whose device the flag selects.
     if cfg.task == "cube":
         env_config = cfg.env_config()
         if cfg.backend == "warp":
@@ -1044,6 +1073,35 @@ def run(cfg: WrenchPPOConfig, *, explicit: frozenset[str] | None = None) -> Path
             eval_vec = VecWrenchCube(
                 cfg.eval_envs, cfg.partner_mode, config=env_config, seed=cfg.seed + 1_000_003
             )
+    elif cfg.task == "docking":
+        # `Docking-v0` is pure torch: there is no separate CPU/GUI backend, so `--backend` only
+        # selects the device (`warp` -> `--device cuda`, the pod path; `cpu` -> the CPU for
+        # parity checks, CI and the short 2-env smokes). The same env code and the same results
+        # run on both, so a checkpoint is device-independent.
+        from callosum.experiments.docking.env import DockingBatchGPU
+
+        env_config = cfg.coop_env_config()
+        device = cfg.device if cfg.backend == "warp" else "cpu"
+        if cfg.backend != "warp":
+            print(
+                "note: docking runs the same analytic torch env on the CPU; the pod path is "
+                "--backend warp --device cuda (CPU is for parity checks, CI and short smokes).",
+                flush=True,
+            )
+        train_vec = DockingBatchGPU(
+            cfg.num_envs,
+            partner_mode=cfg.partner_mode,
+            config=env_config,
+            seed=cfg.seed,
+            device=device,
+        )
+        eval_vec = DockingBatchGPU(
+            cfg.eval_envs,
+            partner_mode=cfg.partner_mode,
+            config=env_config,
+            seed=cfg.seed + 1_000_003,
+            device=device,
+        )
     else:
         env_config = cfg.coop_env_config()
         if cfg.backend == "warp":
@@ -1125,21 +1183,23 @@ def train(
 ) -> Path:
     """The update loop: rollout on `train_vec`, GAE, per-agent PPO, eval, checkpoint.
 
-    `train_vec` / `eval_vec` are `callosum.experiments.cube_wrench.vec_env.VecWrenchCube` objects; they
-    are typed loosely here so the training function itself does not import the simulator
-    (only `run()` does). Under `predicted` every rollout step also builds the policy input
-    `[own observation, ẑ_partner]` from the own-observation history, and every update takes
-    one Bi-JEPA auxiliary step; the checkpoints then carry the module and its optimizer too.
+      `train_vec` / `eval_vec` are `callosum.experiments.cube_wrench.vec_env.VecWrenchCube` objects; they
+      are typed loosely here so the training function itself does not import the simulator
+      (only `run()` does). Under `predicted` every rollout step also builds the policy input
+      `[own observation, ẑ_partner]` from the own-observation history, and every update takes
+      one Bi-JEPA auxiliary step (`--bijepa-freeze-after N` stops the auxiliary training after
+    N updates and keeps the frozen `ẑ_partner` input); the checkpoints then carry the module
+    and its optimizer too.
 
-    Args:
-        cfg: The run config.
-        run_dir: The run directory (`latest.pt`, `config.json`, TensorBoard events).
-        train_vec: The training vec env (`cfg.num_envs` envs).
-        eval_vec: The smaller vec env of the greedy evaluation (`cfg.eval_envs` envs).
-        resumed: The checkpoint payload to continue, or `None` for a fresh run.
+      Args:
+          cfg: The run config.
+          run_dir: The run directory (`latest.pt`, `config.json`, TensorBoard events).
+          train_vec: The training vec env (`cfg.num_envs` envs).
+          eval_vec: The smaller vec env of the greedy evaluation (`cfg.eval_envs` envs).
+          resumed: The checkpoint payload to continue, or `None` for a fresh run.
 
-    Returns:
-        `run_dir`.
+      Returns:
+          `run_dir`.
     """
     from torch.utils.tensorboard import SummaryWriter
 
@@ -1195,7 +1255,12 @@ def train(
 
     if hasattr(train_vec, "software_versions"):
         print(f"env software: {train_vec.software_versions()}", flush=True)
-    env_label = "CubeWrench-v0" if cfg.task == "cube" else f"coop:{cfg.task}"
+    if cfg.task == "cube":
+        env_label = "CubeWrench-v0"
+    elif cfg.task == "docking":
+        env_label = "Docking-v0"
+    else:
+        env_label = f"coop:{cfg.task}"
     print(
         f"run {run_dir} | {env_label} | input_mode {cfg.input_mode} (env partner_mode "
         f"{cfg.partner_mode}, occlusion {cfg.occlusion}) | backend {cfg.backend} | "
@@ -1363,12 +1428,17 @@ def train(
 
         # --- Bi-JEPA auxiliary update (`predicted`) ------------------------------------
         aux_metrics: dict[str, float] = {}
-        if bijepa is not None and bijepa_optimizer is not None and obs_hist_buf is not None:
+        aux_active = (
+            bijepa is not None and bijepa_optimizer is not None and obs_hist_buf is not None
+        )
+        if aux_active and should_update_bijepa(cfg, update):
             hist_a = obs_hist_buf[0].reshape(-1, cfg.history_len, cfg.env_obs_size)
             hist_b = obs_hist_buf[1].reshape(-1, cfg.history_len, cfg.env_obs_size)
             aux_metrics = aux_update(bijepa, bijepa_optimizer, cfg, hist_a, hist_b)
             for tag, value in aux_metrics.items():
                 logger.log(tag, value, global_step)
+        elif aux_active and update == cfg.bijepa_freeze_after + 1:
+            print(f"Bi-JEPA frozen after {cfg.bijepa_freeze_after} updates", flush=True)
 
         # --- Logging, evaluation, checkpoint -------------------------------------------
         if finished_returns:

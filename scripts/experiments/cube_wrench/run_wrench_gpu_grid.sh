@@ -6,14 +6,15 @@
 #   uv pip install --python /root/.callosum/venv/bin/python mujoco-warp==4.0.1
 #
 # Usage (from the repo checkout on the pod):
-#   bash scripts/experiments/cube_wrench/run_wrench_gpu_grid.sh grid      # 12 runs: default/harsh x modes x seeds
+#   bash scripts/experiments/cube_wrench/run_wrench_gpu_grid.sh grid      # 18 runs: default/harsh x modes x seeds
 #   bash scripts/experiments/cube_wrench/run_wrench_gpu_grid.sh sweep     # 4 predicted configs (aux_coef x history_len)
 #   bash scripts/experiments/cube_wrench/run_wrench_gpu_grid.sh eval      # 128-episode greedy evals, 3 seeds per ckpt
+#   bash scripts/experiments/cube_wrench/run_wrench_gpu_grid.sh eval grid # same, only the 18 grid runs (no sweep)
 #   bash scripts/experiments/cube_wrench/run_wrench_gpu_grid.sh summary   # markdown/JSON summary in results_gpu/
 #
 # Grid (`grid`, K=3 concurrent so the graph replays/PPO are not oversubscribed):
 #   default preset: none/oracle/predicted at seeds 1,2  (seed 0 already exists as *_s0)
-#   harsh   preset: none/oracle at seeds 0,1,2
+#   harsh   preset: none/oracle/predicted at seeds 0,1,2 (predicted = the E3 fill-in cells)
 # Each run: 300 updates x 1024 envs x rollout 64, eval every 50 updates, 32 eval episodes.
 # Checkpoints/logs: runs/wrench_gpu_<preset>_<mode>_s<seed>/ and runs/<name>.log.
 #
@@ -45,6 +46,7 @@ GRID_NAMES=(
   wrench_gpu_default_predicted_s1 wrench_gpu_default_predicted_s2
   wrench_gpu_harsh_none_s0 wrench_gpu_harsh_none_s1 wrench_gpu_harsh_none_s2
   wrench_gpu_harsh_oracle_s0 wrench_gpu_harsh_oracle_s1 wrench_gpu_harsh_oracle_s2
+  wrench_gpu_harsh_predicted_s0 wrench_gpu_harsh_predicted_s1 wrench_gpu_harsh_predicted_s2
 )
 EXISTING_DEFAULT_S0=(
   wrench_gpu_default_none_s0 wrench_gpu_default_oracle_s0 wrench_gpu_default_predicted_s0
@@ -122,7 +124,8 @@ case "${1:-}" in
       "default oracle 1" "default oracle 2" \
       "default predicted 1" "default predicted 2" \
       "harsh none 0" "harsh none 1" "harsh none 2" \
-      "harsh oracle 0" "harsh oracle 1" "harsh oracle 2"; do
+      "harsh oracle 0" "harsh oracle 1" "harsh oracle 2" \
+      "harsh predicted 0" "harsh predicted 1" "harsh predicted 2"; do
       set -- $spec
       while [ "$(jobs -rp | wc -l)" -ge "$K" ]; do wait -n || true; done
       train_one "$1" "$2" "$3" "$UPDATES" &
@@ -144,7 +147,11 @@ case "${1:-}" in
     ;;
   eval)
     mkdir -p "$RESULTS"
-    names=("${GRID_NAMES[@]}" "${EXISTING_DEFAULT_S0[@]}" "${SWEEP_NAMES[@]}")
+    if [ "${2:-all}" = "grid" ]; then
+      names=("${GRID_NAMES[@]}" "${EXISTING_DEFAULT_S0[@]}")
+    else
+      names=("${GRID_NAMES[@]}" "${EXISTING_DEFAULT_S0[@]}" "${SWEEP_NAMES[@]}")
+    fi
     for name in "${names[@]}"; do
       [ -f "runs/$name/latest.pt" ] || { echo "skip $name (no checkpoint)"; continue; }
       for seed in $EVAL_SEEDS; do

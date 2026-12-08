@@ -67,7 +67,7 @@ from callosum.experiments.cube_wrench.train import (
     make_policies,
 )
 
-_COOP_TASKS = tuple(task for task in TASKS if task != "cube")
+_COOP_TASKS = tuple(task for task in TASKS if task not in ("cube", "docking"))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -339,6 +339,9 @@ def main(argv: list[str] | None = None) -> int:
     # The hidden-partner variant is part of the run config (TossConfig.occlusion); the
     # checkpoint records it, so the report states which observation layout it was judged on.
     occlusion = str(getattr(env_config, "occlusion", "none"))
+    # The observation delay is part of the run config too (all three task configs), so the
+    # report states the sensing latency the checkpoint was trained and judged under.
+    obs_delay_steps = int(env_config.obs_delay_steps)
     device = torch.device(args.device)
     policies = make_policies(
         env_mode,
@@ -359,7 +362,8 @@ def main(argv: list[str] | None = None) -> int:
     infos: list[dict] = []
     print(
         f"eval {args.checkpoint} | task {cfg.task} | input_mode {input_mode} (env "
-        f"partner_mode {env_mode}, occlusion {occlusion}) | backend {args.backend} | "
+        f"partner_mode {env_mode}, occlusion {occlusion}, obs_delay {obs_delay_steps}) | "
+        f"backend {args.backend} | "
         f"policy input {cfg.env_obs_size + latent_dim} | "
         f"{args.episodes} episodes from held-out seed {args.seed + EVAL_SEED_OFFSET} | "
         "greedy policies",
@@ -399,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         "input_mode": input_mode,
         "partner_mode": env_mode,
         "occlusion": occlusion,
+        "obs_delay_steps": obs_delay_steps,
         "backend": args.backend,
         "policy_input_size": cfg.env_obs_size + latent_dim,
         "latent_dim": latent_dim,

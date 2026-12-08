@@ -45,6 +45,7 @@ from callosum.experiments.cube_wrench.train import (
     make_policies,
     ppo_step,
     save_checkpoint,
+    should_update_bijepa,
 )
 
 _ACTION_DIM = 6
@@ -521,6 +522,44 @@ def test_ridge_probe_rejects_bad_shapes_and_arguments() -> None:
         ridge_probe(features, torch.randn(16, 2), test_fraction=1.0)
     with pytest.raises(ValueError, match="ridge"):
         ridge_probe(features, torch.randn(16, 2), ridge=-1.0)
+
+
+def test_bijepa_freeze_after_schedule_and_validation() -> None:
+    """`bijepa_freeze_after` gates the auxiliary step and rejects negative values."""
+    assert should_update_bijepa(_cfg(bijepa_freeze_after=0), 1) is True
+    assert should_update_bijepa(_cfg(bijepa_freeze_after=0), 10_000) is True
+    assert should_update_bijepa(_cfg(bijepa_freeze_after=3), 1) is True
+    assert should_update_bijepa(_cfg(bijepa_freeze_after=3), 3) is True
+    assert should_update_bijepa(_cfg(bijepa_freeze_after=3), 4) is False
+    with pytest.raises(ValueError, match="update must be"):
+        should_update_bijepa(_cfg(bijepa_freeze_after=3), 0)
+    with pytest.raises(ValueError, match="bijepa_freeze_after"):
+        WrenchPPOConfig(use_bijepa=True, bijepa_freeze_after=-1)
+
+
+def test_train_smoke_with_frozen_bijepa_after_one_update(tmp_path) -> None:
+    """A run that freezes Bi-JEPA after update 1 still completes and checkpoints."""
+    torch.manual_seed(0)
+    cfg = _cfg(
+        num_envs=4,
+        rollout_steps=8,
+        eval_every=1,
+        eval_episodes=2,
+        eval_envs=2,
+        checkpoint_every=1,
+        total_updates=2,
+        bijepa_freeze_after=1,
+    )
+    run_dir = tmp_path / "toy_bijepa_frozen"
+    run_dir.mkdir()
+    torch.manual_seed(cfg.seed)
+    train_vec = _ToyVecWrenchCube(cfg.num_envs, cfg.env_obs_size)
+    eval_vec = _ToyVecWrenchCube(cfg.eval_envs, cfg.env_obs_size)
+    wrench_ppo.train(cfg, run_dir, train_vec, eval_vec)
+    payload = load_checkpoint(run_dir / "latest.pt")
+    assert payload["update"] == cfg.total_updates == 2
+    assert payload["input_mode"] == "predicted"
+    assert payload["bijepa"] and payload["bijepa_optimizer"]
 
 
 def test_checkpoint_config_matches_the_dataclass_fields() -> None:

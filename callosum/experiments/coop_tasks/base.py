@@ -45,7 +45,14 @@ block is present only under `partner_mode="oracle"`, so the "none" mode cannot l
 task config may additionally set `occlusion="partner"` (the hidden-partner `OccludedToss-v0`
 variant of `PLAN.md`): the env then hides the shared fields OWNED by the partner (the partner
 paddle) while keeping the shared object (the ball) and the agent's own fields; the privileged
-`oracle` partner block is not masked, so `oracle` stays the upper bound.
+`oracle` partner block is not masked, so `oracle` stays the upper bound. The task config also
+carries the deterministic observation delay `obs_delay_steps` (`PLAN.md` "Observation-delay
+regime"): `reset` returns the initial observation undelayed and pre-fills the buffer with it,
+and `step` returns the observation assembled `K` steps back through the pure
+`ObservationDelayBuffer`. The delay applies to the WHOLE vector in every partner mode (the
+privileged `oracle` block included), so all modes share the same sensing latency; the
+observation width is unchanged, so checkpoints stay compatible. `final_obs` bookkeeping is not
+a concern of this class (the GPU backend builds it before the delay).
 """
 
 from __future__ import annotations
@@ -64,6 +71,7 @@ from callosum.experiments.coop_tasks.logic import (
     AGENT_KEYS,
     CoopTaskSpec,
     EpisodeRandomization,
+    ObservationDelayBuffer,
     action_value_fields,
     build_observation,
     command_value_fields,
@@ -75,6 +83,7 @@ from callosum.experiments.coop_tasks.logic import (
     privileged_value_fields,
     sample_episode_randomization,
     team_reward,
+    validate_obs_delay_steps,
     validate_occlusion,
     validate_partner_mode,
     wind_active_on_step,
@@ -144,6 +153,8 @@ class CoopTaskEnv(gymnasium.Env):
         # The hidden-partner variant lives in the task config (TossConfig.occlusion); tasks
         # without the field are never occluded.
         self.occlusion = validate_occlusion(getattr(self.config, "occlusion", "none"))
+        self.obs_delay_steps = validate_obs_delay_steps(self.config.obs_delay_steps)
+        self._obs_delay = ObservationDelayBuffer(self.obs_delay_steps)
         self._task_spec = self.SPEC
 
         self._model = mujoco.MjModel.from_xml_path(str(_ASSETS_DIR / self.ASSET_NAME))
@@ -207,7 +218,9 @@ class CoopTaskEnv(gymnasium.Env):
             options: Unused (gymnasium compatibility).
 
         Returns:
-            `(obs, info)` with the observation dict and the initial diagnostics.
+            `(obs, info)` with the observation dict and the initial diagnostics. The returned
+            observation is NEVER delayed (it is the start of the new episode); it pre-fills the
+            delay buffer, so the first `obs_delay_steps` steps then return it.
         """
         del options
         episode_seed = self.config.seed + self._episode_index if seed is None else int(seed)
@@ -231,7 +244,9 @@ class CoopTaskEnv(gymnasium.Env):
         self._reset_task_state(randomization)
         mujoco.mj_forward(self._model, self._data)
         self._prev_potential = self._task_potential()
-        return self._observation(), self._info(succeeded=False)
+        observation = self._observation()
+        self._obs_delay.reset(observation)
+        return observation, self._info(succeeded=False)
 
     def step(
         self, action: dict[str, np.ndarray]
@@ -243,11 +258,13 @@ class CoopTaskEnv(gymnasium.Env):
                 commands in `[-1, 1]`.
 
         Returns:
-            `(obs, reward, terminated, truncated, info)`. The reward is `failure_penalty`
-            on the step that first crosses the failure bounds, `success_bonus -
-            step_penalty` on the success step and `-step_penalty` otherwise (plus the
-            potential-based shaping delta on non-terminal steps). Failure has priority: a
-            failure step never pays the success bonus and its `info["success"]` is False.
+            `(obs, reward, terminated, truncated, info)`. `obs` is the DELAYED observation
+            (`config.obs_delay_steps` control steps back; the initial observation during the
+            warm-up), the reward is `failure_penalty` on the step that first crosses the
+            failure bounds, `success_bonus - step_penalty` on the success step and
+            `-step_penalty` otherwise (plus the potential-based shaping delta on non-terminal
+            steps). Failure has priority: a failure step never pays the success bonus and its
+            `info["success"]` is False.
         """
         if self._randomization is None:
             raise RuntimeError("call reset() before step()")
@@ -304,7 +321,8 @@ class CoopTaskEnv(gymnasium.Env):
         self._prev_potential = potential_now
         terminated = succeeded or failed
         truncated = (not terminated) and self._step_index >= cfg.max_control_steps
-        return self._observation(), reward, terminated, truncated, self._info(succeeded)
+        observation = self._obs_delay.push(self._observation())
+        return observation, reward, terminated, truncated, self._info(succeeded)
 
     # --- state ---------------------------------------------------------------------------
     @property

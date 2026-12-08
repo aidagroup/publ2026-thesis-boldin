@@ -56,6 +56,15 @@ as the CPU env (`pack_episode_randomization` uploads them as tensors; an auto-re
 samples the worlds that finished), so a batch world reproduces the CPU env of the same seed
 subject to the float32 Warp physics against the float64 MuJoCo CPU path.
 
+Observation delay (`PLAN.md` "Observation-delay regime"): `config.obs_delay_steps = K` lags the
+returned policy-input observation by `K` control steps for both roles, through a plain-torch
+ring buffer OUTSIDE the CUDA graph. `reset` returns the undelayed initial observation and
+pre-fills the ring (so the first `K` steps return it), `step` pushes this step's observation
+once and returns the `K`-back one, and a world that auto-resets has its ring refilled with its
+new initial observation -- its previous episode's history never leaks. `final_obs` stays
+undelayed, the width is unchanged, and `K=0` allocates nothing and is behaviour-identical to
+the previous backend. The `K>0` path is mirrored by the CPU env's `ObservationDelayBuffer`.
+
 Install (GPU pod only): the dependency is Linux/CUDA-only, so it lives in the OPTIONAL
 `sandbox-gpu` extra and is never installed by the default/macOS/CI sync:
 
@@ -115,6 +124,7 @@ from callosum.experiments.coop_tasks.logic import (
     shared_field_indices,
     shared_fields_for,
     task_spec,
+    validate_obs_delay_steps,
     validate_occlusion,
     validate_partner_mode,
     validate_task,
@@ -684,6 +694,9 @@ class CoopBatchGPU:
         # independent of its return value so the GPU backend is robust to either form.
         self.occlusion = getattr(self.config, "occlusion", "none")
         validate_occlusion(self.occlusion)
+        # Deterministic observation delay (`PLAN.md` "Observation-delay regime"): one value
+        # per run for both agents, mirrored bit-for-bit with the CPU `CoopTaskEnv`.
+        self.obs_delay_steps = validate_obs_delay_steps(self.config.obs_delay_steps)
         self.num_envs = int(num_envs)
         self._spec = task_spec(task)
         self.obs_dim = obs_size(self._spec, partner_mode, occlusion=self.occlusion)
@@ -778,6 +791,22 @@ class CoopBatchGPU:
         self._last_command = {
             role: torch.zeros_like(self._last_applied[role]) for role in AGENT_KEYS
         }
+        # The observation-delay rings (`PLAN.md` "Observation-delay regime"): one per role,
+        # `(nworld, K+1, obs_dim)`, written exactly once per step with the policy-input
+        # observation. Like the action-latency queue above, the delay is plain torch OUTSIDE
+        # the captured CUDA graph; the rings are allocated only when K>0, so the default
+        # (K=0) path stays allocation- and behaviour-identical.
+        self._obs_write_pos = 0
+        self._obs_delay: dict[str, torch.Tensor] = {}
+        if self.obs_delay_steps > 0:
+            self._obs_delay = {
+                role: torch.zeros(
+                    (self.num_envs, self.obs_delay_steps + 1, self.obs_dim),
+                    dtype=torch.float32,
+                    device=zeros,
+                )
+                for role in AGENT_KEYS
+            }
         self._params = {
             role: torch.zeros(
                 (self.num_envs, len(_PARAM_FIELDS)), dtype=torch.float32, device=zeros
@@ -1440,12 +1469,17 @@ class CoopBatchGPU:
             seed: Base episode seed; `None` uses the constructor's seed.
 
         Returns:
-            `{role: (nworld, obs_dim)}` first observation of each world.
+            `{role: (nworld, obs_dim)}` first observation of each world. It is NEVER delayed
+            (it is the start of the new episode); it pre-fills the delay rings, so the first
+            `obs_delay_steps` steps then return it, exactly like the CPU env.
         """
         base = self._base_seed if seed is None else int(seed)
         self._install_randomization([base + index for index in range(self.num_envs)], None)
         self._ready = True
-        return self._build_observations()
+        observations = self._build_observations()
+        self._fill_observation_delay(None, observations)
+        self._obs_write_pos = 0
+        return observations
 
     # --- observations -------------------------------------------------------------------
     def _build_observations(self) -> dict[str, torch.Tensor]:
@@ -1523,6 +1557,58 @@ class CoopBatchGPU:
             self._goal[:, 0] = self._passes.to(torch.float32)
             self._goal[:, 1] = float(self.config.n_passes)
         return self._goal
+
+    # --- observation delay ---------------------------------------------------------------
+    def _fill_observation_delay(
+        self, indices: torch.Tensor | None, observations: dict[str, torch.Tensor]
+    ) -> None:
+        """Fill the delay rings with `observations` (all worlds or only the `indices` rows).
+
+        `indices=None` is the full reset: every slot of every agent's ring is set to the new
+        episode's initial observation, exactly like `CoopTaskEnv.reset` pre-filling the pure
+        `ObservationDelayBuffer` (so the first `K` steps of the episode return it). A row index
+        tensor is the auto-reset of the worlds that finished on this step: their rings are
+        refilled with their OWN new initial observation, so the previous episode's history
+        cannot leak across the episode boundary. A no-op when `K=0`.
+        """
+        if self.obs_delay_steps == 0:
+            return
+        slots = self.obs_delay_steps + 1
+        for role in AGENT_KEYS:
+            buffer = self._obs_delay[role]
+            if indices is None:
+                buffer.copy_(observations[role].unsqueeze(1).expand(-1, slots, -1))
+            else:
+                buffer[indices] = observations[role][indices].unsqueeze(1).expand(-1, slots, -1)
+
+    def _push_observation_delay(
+        self, observations: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        """Write this step's observations ONCE and gather each agent's `K`-back observation.
+
+        Mirrors `ObservationDelayBuffer.push`: the ring is written exactly once per step at
+        `self._obs_write_pos` and the value `obs_delay_steps` slots back is returned (the
+        initial observation while the ring warms up). Pure torch, called outside the captured
+        CUDA graph, so the graph replay is unaffected.
+        """
+        capacity = self.obs_delay_steps + 1
+        read_position = (self._obs_write_pos - self.obs_delay_steps) % capacity
+        gather_index = torch.full(
+            (self.num_envs, 1, 1),
+            read_position,
+            dtype=torch.long,
+            device=self._torch_device,
+        )
+        delayed: dict[str, torch.Tensor] = {}
+        for role in AGENT_KEYS:
+            buffer = self._obs_delay[role]
+            buffer[:, self._obs_write_pos, :] = observations[role]
+            # `gather` copies, so the returned tensor never aliases the mutable ring.
+            delayed[role] = torch.gather(
+                buffer, 1, gather_index.expand(-1, 1, self.obs_dim)
+            ).squeeze(1)
+        self._obs_write_pos = (self._obs_write_pos + 1) % capacity
+        return delayed
 
     # --- gym-like step ------------------------------------------------------------------
     def step(self, actions: dict[str, torch.Tensor | np.ndarray]) -> CoopGpuStep:
@@ -1618,6 +1704,12 @@ class CoopBatchGPU:
         elif self.task == "pendulum":
             self._update_pendulum_tracker()
         observations = self._build_observations()
+        # Push this step's observation ONCE into the delay rings before the auto-reset below:
+        # `final_obs` keeps the undelayed observation (the truncation bootstrap), while the
+        # policy stream sees it `obs_delay_steps` control steps later.
+        delayed = (
+            self._push_observation_delay(observations) if self.obs_delay_steps > 0 else observations
+        )
         succeeded, failed, potential_now = self._task_reward()
         if bool(invalid.any()):
             succeeded = succeeded & ~invalid
@@ -1659,6 +1751,15 @@ class CoopBatchGPU:
             ) = self._finished_statistics(done_rows, succeeded)
             self._reset_worlds(done_rows)
         observations = self._build_observations()
+        if self.obs_delay_steps > 0:
+            if int(done_rows.numel()) > 0:
+                # The auto-reset worlds start a new episode: their rings are refilled with
+                # their new initial observation and the returned observation is that initial
+                # one (undelayed), exactly like the CPU vec wrapper's auto-reset contract.
+                self._fill_observation_delay(done_rows, observations)
+                for role in AGENT_KEYS:
+                    delayed[role][done_rows] = observations[role][done_rows]
+            observations = delayed
         return CoopGpuStep(
             obs=observations,
             reward=reward,

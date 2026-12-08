@@ -102,6 +102,11 @@ this far BELOW the TCP (a normal equator grasp puts it ~0.5 cm above; the
 post-flip vertical-jaw release leaves it ~2.4 cm below, wedged on the pad)."""
 IK_POSITION_TOL = 3e-3  # m
 IK_ANGLE_TOL = np.deg2rad(8)
+SEAT_ANGLE_TOL = np.deg2rad(25)
+"""Orientation tolerance of the seat-drag leg: the drag keeps the cube between the pads and
+is forgiving in attitude, so a strict 8-degree path that IK cannot realize at the workspace
+edge is retried with this looser bound before falling back to a bare vertical lift (the
+fallback does not press, so a failed seat leaves the cube hanging and the release drops it)."""
 _DELTA_LIMIT = 0.05
 _ROTATOR_IK_MARGIN = 0.002
 _ROTATOR_HOVER = 0.07
@@ -1130,6 +1135,18 @@ class SkillsRuntime:
         goal[:, :2] = home[:, :2] + drag_overshoot(home[:, :2], cube[:, :2])
         goal[:, 2] = tcp[:, 2] + (home[:, 2] - cube[:, 2]) - SEAT_PRESS
         paths, ok = self._plan_path_world(0, envs, goal, finger, open_axis)
+        if not ok.all():
+            # The seat is a forgiving drag, not a precision pose: at the workspace edge the
+            # strict orientation tolerance can make the whole Cartesian path infeasible, and the
+            # bare vertical fallback below does not PRESS (the cube stays hanging and the
+            # release drops it). Retry the failing environments with the looser seat tolerance
+            # before giving up.
+            relaxed, ok_relaxed = self._plan_path_world(
+                0, envs, goal, finger, open_axis, angle_tol=SEAT_ANGLE_TOL
+            )
+            take = ~ok & ok_relaxed
+            paths[take] = relaxed[take]
+            ok = ok | ok_relaxed
         if not ok.all():
             vpaths, vok = self._plan_vertical(0, envs, -LIFT_HEIGHT)
             paths = np.where(ok[:, None, None], paths, vpaths)

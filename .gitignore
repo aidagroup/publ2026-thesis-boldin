@@ -272,5 +272,29 @@ results_toss_bc/
 # Hidden-partner occlusion eval JSONs
 results_occ2/
 
+# Hidden-partner OccludedToss-v0 eval JSONs (E1, 2026-12-06)
+results_coop_occl/
+
 # Local gh CLI cache
 .gh-cache/
+
+# Observation-delay and Docking-v0 evaluation JSONs (server artifacts)
+results_obsdelay/
+results_docking/
+
+# Report figure artifacts (only the delay-sweep figure is referenced by the markdown docs;
+# the rest are embedded in the НИР DOCX and are build artifacts)
+docs/figures/*
+!docs/figures/fig_obs_delay.png
+
+# Documents (report DOCX/PDF and other office files) are kept locally only, not in the repo
+*.docx
+*.doc
+*.pdf
+*.odt
+*.rtf
+*.pptx
+*.ppt
+*.xlsx
+*.xls
+*.ods

@@ -32,10 +32,12 @@ from callosum.experiments.coop_tasks.config import (
 from callosum.experiments.coop_tasks.logic import (
     AGENT_KEYS,
     CARTPOLE_SPEC,
+    MAX_OBS_DELAY_STEPS,
     PENDULUM_SPEC,
     TASK_SPECS,
     TIME_FIELD,
     TOSS_SPEC,
+    ObservationDelayBuffer,
     amplitude_deg,
     build_observation,
     cartpole_failure,
@@ -56,6 +58,7 @@ from callosum.experiments.coop_tasks.logic import (
     task_obs_size,
     task_spec,
     team_reward,
+    validate_obs_delay_steps,
     validate_partner_mode,
     validate_task,
     wind_active_on_step,
@@ -394,6 +397,93 @@ def test_amplitude_deg() -> None:
     assert amplitude_deg(-math.pi / 2) == pytest.approx(90.0)
 
 
+# --- observation delay (PLAN.md "Observation-delay regime") -------------------------------
+
+
+def _delay_obs(left: float, right: float) -> dict[str, np.ndarray]:
+    """A two-agent observation dict whose agent vectors are filled with the given values."""
+    return {
+        key: np.full(3, value, dtype=np.float32) for key, value in zip(AGENT_KEYS, (left, right))
+    }
+
+
+def test_observation_delay_buffer_returns_the_k_back_observation() -> None:
+    """`push` writes once and returns the observation from K control steps back."""
+    buffer = ObservationDelayBuffer(2)
+    initial = _delay_obs(0.0, 10.0)
+    buffer.reset(initial)
+    stream = [_delay_obs(float(step), 10.0 + step) for step in range(1, 7)]
+    for index, observation in enumerate(stream):
+        delayed = buffer.push(observation)
+        # Warm-up padding: the first K pushes return the initial observation.
+        expected = initial if index < 2 else stream[index - 2]
+        np.testing.assert_array_equal(delayed["left"], expected["left"])
+        np.testing.assert_array_equal(delayed["right"], expected["right"])
+    assert buffer.delay_steps == 2
+
+
+def test_observation_delay_buffer_is_independent_per_agent() -> None:
+    """Each agent has its own ring: different histories cannot cross agents."""
+    buffer = ObservationDelayBuffer(1)
+    buffer.reset(_delay_obs(0.0, 0.0))
+    first = buffer.push(_delay_obs(1.0, 2.0))
+    second = buffer.push(_delay_obs(3.0, 4.0))
+    np.testing.assert_array_equal(first["left"], np.zeros(3, np.float32))
+    np.testing.assert_array_equal(first["right"], np.zeros(3, np.float32))
+    np.testing.assert_array_equal(second["left"], np.full(3, 1.0, np.float32))
+    np.testing.assert_array_equal(second["right"], np.full(3, 2.0, np.float32))
+
+
+def test_observation_delay_buffer_zero_delay_is_transparent() -> None:
+    """`K=0` returns the observation just pushed, i.e. the unchanged behaviour."""
+    buffer = ObservationDelayBuffer(0)
+    buffer.reset(_delay_obs(0.0, 0.0))
+    observation = _delay_obs(1.5, -2.5)
+    delayed = buffer.push(observation)
+    for key in AGENT_KEYS:
+        np.testing.assert_array_equal(delayed[key], observation[key])
+
+
+def test_observation_delay_buffer_returns_copies_and_reset_clears_history() -> None:
+    """The returned/history arrays are copies, and `reset` starts from the new episode."""
+    buffer = ObservationDelayBuffer(2)
+    buffer.reset(_delay_obs(0.0, 0.0))
+    observation = _delay_obs(1.0, 2.0)
+    delayed = buffer.push(observation)
+    delayed["left"][:] = 99.0  # mutating the result must not corrupt the ring
+    observation["left"][:] = 77.0  # nor may the caller's vector mutate the ring
+    np.testing.assert_array_equal(
+        buffer.push(_delay_obs(3.0, 4.0))["left"], np.zeros(3, np.float32)
+    )
+    # A new episode's reset replaces the whole history with its initial observation.
+    buffer.reset(_delay_obs(5.0, 6.0))
+    for step in range(3):
+        delayed = buffer.push(_delay_obs(5.0 + step, 6.0 + step))
+        np.testing.assert_array_equal(delayed["left"], np.full(3, 5.0, np.float32))
+        np.testing.assert_array_equal(delayed["right"], np.full(3, 6.0, np.float32))
+
+
+def test_observation_delay_buffer_rejects_bad_input() -> None:
+    """The delay domain, the reset-before-push rule and the key/width checks are enforced."""
+    with pytest.raises(ValueError, match="obs_delay_steps"):
+        ObservationDelayBuffer(-1)
+    with pytest.raises(ValueError, match="obs_delay_steps"):
+        ObservationDelayBuffer(MAX_OBS_DELAY_STEPS + 1)
+    buffer = ObservationDelayBuffer(1)
+    with pytest.raises(RuntimeError, match="reset"):
+        buffer.push(_delay_obs(0.0, 0.0))
+    with pytest.raises(ValueError, match="keys"):
+        buffer.reset({"left": np.zeros(3, np.float32)})
+    buffer.reset(_delay_obs(0.0, 0.0))
+    with pytest.raises(ValueError, match="keys"):
+        buffer.push({**_delay_obs(0.0, 0.0), "extra": np.zeros(3, np.float32)})
+    with pytest.raises(ValueError, match="shape"):
+        buffer.push({"left": np.zeros(4, np.float32), "right": np.zeros(3, np.float32)})
+    assert validate_obs_delay_steps(MAX_OBS_DELAY_STEPS) == MAX_OBS_DELAY_STEPS
+    with pytest.raises(ValueError, match="obs_delay_steps"):
+        validate_obs_delay_steps(MAX_OBS_DELAY_STEPS + 1)
+
+
 # --- configs -----------------------------------------------------------------------------
 
 
@@ -445,8 +535,11 @@ def test_pendulum_config_defaults_match_the_task_spec() -> None:
         (CartPoleConfig, {"target_x": 2.0}),
         (CartPoleConfig, {"shaping_pos_coef": -0.1}),
         (CartPoleConfig, {"seed": -1}),
+        (CartPoleConfig, {"obs_delay_steps": -1}),
+        (CartPoleConfig, {"obs_delay_steps": 9}),
         (PendulumConfig, {"hinge_limit": 0.0}),
         (PendulumConfig, {"hinge_limit": 1.0}),  # below failure_angle
+        (PendulumConfig, {"obs_delay_steps": MAX_OBS_DELAY_STEPS + 1}),
         (PendulumConfig, {"target_amplitude": 0.0}),
         (PendulumConfig, {"hold_cycles": 0}),
         (PendulumConfig, {"hold_cycles": 99}),
@@ -471,6 +564,8 @@ def test_pendulum_config_defaults_match_the_task_spec() -> None:
         (TossConfig, {"shaping_pass_coef": -0.1}),
         (TossConfig, {"court_y": 0.0}),
         (TossConfig, {"pad_anticipation_x": 0.0}),
+        (TossConfig, {"obs_delay_steps": -2}),
+        (TossConfig, {"obs_delay_steps": MAX_OBS_DELAY_STEPS + 1}),
     ],
 )
 def test_task_configs_reject_out_of_domain_fields(factory, kwargs) -> None:
@@ -545,6 +640,28 @@ def test_randomization_override_helper_keeps_the_config_valid() -> None:
     assert strict.rail_limit == cfg.rail_limit
 
 
+def test_obs_delay_steps_is_a_per_run_config_field() -> None:
+    """Every coop config carries the delay; `coop_config` forwards it and validates the range."""
+    for task, factory in (
+        ("cartpole", CartPoleConfig),
+        ("pendulum", PendulumConfig),
+        ("toss", TossConfig),
+    ):
+        assert factory().obs_delay_steps == 0
+        assert coop_config(task).obs_delay_steps == 0
+        for delay in (0, 1, MAX_OBS_DELAY_STEPS):
+            assert coop_config(task, obs_delay_steps=delay).obs_delay_steps == delay
+        for bad in (-1, MAX_OBS_DELAY_STEPS + 1):
+            with pytest.raises(ValueError, match="obs_delay_steps"):
+                coop_config(task, obs_delay_steps=bad)
+        # `dataclasses.replace` re-runs the validation too.
+        with pytest.raises(ValueError, match="obs_delay_steps"):
+            replace(factory(), obs_delay_steps=MAX_OBS_DELAY_STEPS + 1)
+    # The delay only lags the stream: the observation width (and `occlusion`) is unchanged.
+    assert coop_obs_size("toss", "none", occlusion="partner") == 20
+    assert TossConfig(obs_delay_steps=MAX_OBS_DELAY_STEPS, occlusion="partner").action_size == 3
+
+
 # --- task-aware trainer config (pure) ----------------------------------------------------
 
 
@@ -557,7 +674,7 @@ def test_wrench_ppo_config_is_task_aware() -> None:
         task_obs_size,
     )
 
-    assert TASKS == ("cube", "cartpole", "pendulum", "toss")
+    assert TASKS == ("cube", "cartpole", "pendulum", "toss", "docking")
     assert WrenchPPOConfig().task == "cube"
     assert WrenchPPOConfig().agent_keys == ("holder", "rotator")
     assert WrenchPPOConfig().action_size == 6

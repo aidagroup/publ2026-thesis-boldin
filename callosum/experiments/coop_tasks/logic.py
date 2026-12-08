@@ -55,6 +55,17 @@ Partner keys and the occluded shared keys are always present in `values`; the mo
 alone decide whether they reach the vector, so the "none" leakage rule and the occlusion mask
 are concentrated in one pure function and tested bit-for-bit.
 
+The observation-delay variant (`PLAN.md` "Observation-delay regime") lags the WHOLE
+observation vector of both agents by a deterministic per-run `K` control steps: the
+observation the env returns at step `t` is the one it assembled at step `t - K` (`K = 0` is the
+unchanged behaviour). Its pure per-agent ring buffer lives in
+`callosum.common.obs_delay.ObservationDelayBuffer` (shared with the `Docking-v0` line) and is
+re-exported below together with `MAX_OBS_DELAY_STEPS`/`validate_obs_delay_steps`, so the suite's
+imports stay unchanged; `reset` pre-fills the buffer with the initial observation (so the first
+`K` steps return that observation), an auto-reset world refills its history, and the privileged
+`partner_mode="oracle"` block is delayed as well, so all three policy-input modes share the
+same sensing latency.
+
 The action path is testable here too: `delayed_command` is the per-agent latency queue (a
 command becomes the applied one exactly `latency_steps` steps later) and
 `in_start_delay` decides whether the command is currently suppressed. `one_sided_allocation`
@@ -73,6 +84,12 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
+
+from callosum.common.obs_delay import (  # noqa: F401  (re-exported: the suite's imports stay)
+    MAX_OBS_DELAY_STEPS,
+    ObservationDelayBuffer,
+    validate_obs_delay_steps,
+)
 
 AGENT_KEYS = ("left", "right")
 """The two agent keys, in the env's action-/observation-space order.

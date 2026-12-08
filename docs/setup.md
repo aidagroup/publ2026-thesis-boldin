@@ -147,6 +147,26 @@ observations** (its URDF loader builds `RenderMaterial()` unconditionally;
 script checks this and, if needed, installs a newer Vulkan loader with conda
 (see the runbook).
 
+`conda.anaconda.org` (conda-forge) is reachable from the current pod (verified
+2026-12-06), so the loader can be installed even when `conda` itself is absent —
+use micromamba from GitHub and the setup script's paths:
+
+```bash
+curl -Ls https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-64 \
+  -o /usr/local/bin/micromamba && chmod +x /usr/local/bin/micromamba
+MAMBA_ROOT_PREFIX=~/.callosum/mamba micromamba create -y -p ~/.callosum/mesa \
+  -c conda-forge mesalib vulkan-tools
+mkdir -p ~/.callosum/vklib
+ln -sfn ~/.callosum/mesa/lib/libvulkan.so.1 ~/.callosum/vklib/libvulkan.so.1
+# per run (or add to the terminal profile; this is what the setup env file would export):
+export LD_LIBRARY_PATH=~/.callosum/vklib
+export VK_ICD_FILENAMES=~/.callosum/mesa/share/vulkan/icd.d/lvp_icd.x86_64.json
+python -c "import sapien; sapien.Scene(); print('vulkan ok')"
+```
+
+This is enough for ManiSkill state observations and the scripted-conductor gates
+(`render_backend="none"`); camera rendering still needs a hardware device.
+
 ## Network access on the server
 
 Outbound internet on the server is **allowlisted**, not open. Currently reachable:
@@ -165,8 +185,9 @@ Use `llm-proxy.spirit.culab.ru` from the server for any LLM tooling; ask the
 server owner for the API format.
 
 Anything else is blocked, notably `wandb.ai` (so there is no hosted experiment
-tracker) and, **unverified**, `conda.anaconda.org` (conda-forge, used only by the
-Vulkan-loader fallback in the setup script). The server owner can open
+tracker). `conda.anaconda.org` (conda-forge, used only by the Vulkan-loader
+fallback in the setup script) is reachable from the current pod (verified
+2026-12-06, HTTP 200). The server owner can open
 additional hosts on request. Before adding a dependency or service that
 downloads from a new host, check it is reachable from the server:
 
