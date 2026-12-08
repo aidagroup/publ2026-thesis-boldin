@@ -286,3 +286,15 @@ results_docking/
 # the rest are embedded in the НИР DOCX and are build artifacts)
 docs/figures/*
 !docs/figures/fig_obs_delay.png
+
+# Documents (report DOCX/PDF and other office files) are kept locally only, not in the repo
+*.docx
+*.doc
+*.pdf
+*.odt
+*.rtf
+*.pptx
+*.ppt
+*.xlsx
+*.xls
+*.ods
