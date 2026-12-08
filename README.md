@@ -1,186 +1,192 @@
-# AIDA. Final Thesis. Callosum
+# AIDA. Финальная работа. Callosum
 
-> Две руки-манипулятора **SO-ARM101** с параллельным захватом Robonine, каждая — самостоятельный децентрализованный агент, совместно собирают кубик Рубика. Координация — через **Bi-JEPA** (латентное предсказание партнёра, без обмена сообщениями). Обучение в GPU-симуляции (ManiSkill) с переносом **sim2real** на реальное железо.
+Две руки-манипулятора SO-ARM101 с параллельными захватами Robonine работают как два
+децентрализованных агента: у каждого только собственное наблюдение, без центрального
+контроллера и без канала связи на исполнении. Координация строится на Bi-JEPA – каждый агент
+предсказывает латентное состояние партнёра по своей истории наблюдений. Обучение идёт в
+GPU-симуляции (ManiSkill, reduced-модель на MuJoCo/warp, аналитическая задача стыковки), перенос
+на реальное железо – следующий этап.
 
-**📂 Рабочие материалы для диплома:** [`docs/thesis/`](docs/thesis/README.md) — заметки-исходники (идея, обзор литературы, метод, эксперименты, стек).
-**⚙️ Сетап и деплой:** [`docs/setup.md`](docs/setup.md).
+Состояние на 2026-12-08. Отчёт НИР (31 с., 4 рис., 9 табл.) лежит локально в `docs/` и в
+репозиторий не коммитится; исходные тексты и результаты дублируются в `docs/research-report.md`
+и `docs/results-*.md`.
 
-**🦾 Learned arm policy (2026-11-22):** в skill-линии SO-ARM101 починен env и обучена
-BC-политика на один поворот: conductor `U` — success 1.000; learned BC — honest eval
-**0.719/64 эп.**, learned-демо success=True, 90°, 14.5 s
-(`demo/arms_face_turn/demo_arms_learned_turn.mp4`). Мост reduced→arms:
-`demo/bridge/`. Детали — `docs/results-arm-skill-e1.md`, `docs/results-wrench-bridge.md`;
-sexy move пока blocked на флипе.
+## Что проверялось
 
-**🕵️ OccludedToss (hidden partner, 2026-11-22):** партнёрская ракетка скрыта из наблюдений;
-Bi-JEPA `predicted` **0.860** vs `none` 0.945 vs `oracle` 0.895 (3×3×128) — скрытие почти не
-вредит `none`, метод не подтверждается и здесь. Детали — `docs/results-coop-suite.md`.
+Гипотеза H1: пара решает задачу, которую не решает один агент (неаддитивность).
+Гипотеза H2: привилегированное знание о партнёре даёт измеримый выигрыш, когда партнёр не
+читается из текущего наблюдения.
+Гипотеза H3: латентное предсказание партнёра (Bi-JEPA) превращает это знание в выигрыш
+децентрализованной политики.
 
-**⏱️ Задержка наблюдения (2026-12-06):** детерминированная задержка наблюдения `K` (control
-steps, `--obs-delay-steps`) делает партнёра реально скрытым. На cart-pole при `K=2` `oracle`
-**0.636** против `none` **0.273** (`oracle−none = +0.364`), тогда как при `K=0` разрыв был
-−0.048; на баллистическом toss задержка ничего не меняет (−0.007) — граница применимости.
-Bi-JEPA `predicted` разрыв не закрывает. Детали — [`docs/results-obs-delay.md`](docs/results-obs-delay.md).
-
-**🚀 Docking-v0 (2026-12-06):** новая аналитическая 2D-задача со скрытыми причалами (чистый
-torch, `--task docking`). Вариант 1 (скорость партнёра видна): none **0.883** / oracle 0.669 /
-predicted 0.227 — скрытый причал сам по себе намерения не скрывает. Вариант 2
-(`--no-docking-observe-partner-velocity`, скорость скрыта): none 0.411 / oracle **0.896** —
-разрыв **+0.485**, то есть намерение читалось из одного кадра; Bi-JEPA и здесь не закрывает
-разрыв (0.092). Детали — [`docs/results-docking.md`](docs/results-docking.md).
-
-**🦾 Toss на реальной физике (2026-11-22):** MOCAP-ракетки заменены динамическими серво-телами
-с коллизиями ракетка–ракетка/мяч; найден и исправлен баг GPU-контактов, из-за которого success был
-недостижим. Итог GPU-абляции (3 сида × 3 базы × 128 эп.): none **0.955**, oracle 0.950,
-predicted 0.950. Демо: `demo/coop/toss/demo_toss_*`; отчёт — `docs/results-coop-suite.md`,
-BC-негатив — `docs/toss-bc-baseline.md`.
-
-**⚡ GPU-first:** все прогоны экспериментов (обучение, eval, демо) — только на GPU (`mujoco_warp`/CUDA); CPU — лишь unit/parity/CI. Правило зафиксировано в AGENTS.md и PLAN.md.
-
-**🧭 Текущий статус (2026-11-21):** главная линия к предзащите 2026-12-14 — **reduced-модель `CubeWrench-v0`** (MuJoCo): изолированный куб «ядро + активный слой», два децентрализованных агента прикладывают непрерывные 6D-моменты; ablation `none/oracle/predicted` (Bi-JEPA). Руки SO-ARM101 (ветка `step/2.3-skill-level-marl`, skill-level MARL) заморожены как весенний мост. Подробности — [`PLAN.md`](PLAN.md), дорожная карта — [`openspec/project.md`](openspec/project.md); бенчмарк-анализ — [`docs/thesis/02-related-work.md`](docs/thesis/02-related-work.md). Данные и окружение на сервере хранятся в постоянном `$HOME` (`~/callosum`), см. [`docs/setup.md`](docs/setup.md) и [`docs/server-runbook.md`](docs/server-runbook.md). Правила работы для ассистента – в [`AGENTS.md`](AGENTS.md).
-
-## Результаты reduced-модели (2026-11-21)
-
-К предзащите главная линия — **reduced-модель `CubeWrench-v0`** (MuJoCo): изолированный куб «ядро + активный слой», два децентрализованных агента прикладывают непрерывные 6D-моменты; руки SO-ARM101 — весенний мост. Полный отчёт: [`docs/results-wrench-cube.md`](docs/results-wrench-cube.md), план и гейты — [`PLAN.md`](PLAN.md), спецификации — [`openspec/changes/add-wrench-cube-reduced-model/`](openspec/changes/add-wrench-cube-reduced-model/).
-
-- Среда валидна: скриптовый oracle 0.99 на 256 эпизодах, `rotator-only` 0.0 (неаддитивность).
-- GPU-бэкенд (`mujoco_warp`, CUDA graph): 10.8×/26×/53× env-throughput, parity и determinism проверены.
-- Честная абляция (held-out, 128 эп. × 3 сида): **none 1.000 / oracle 0.901 / predicted 0.932** на default; на harsh — **oracle 0.969 / none 0.839** (gap +0.13). Асимптотического разрыва нет; привилегированная информация даёт скорость обучения и устойчивость, Bi-JEPA в текущей реализации пока не обгоняет none — отрицательный промежуточный результат, план улучшения в отчёте.
-- Демо: [`demo/cube_wrench/demo_policy_vs_oracle.mp4`](demo/cube_wrench/demo_policy_vs_oracle.mp4), [`demo/cube_wrench/demo_preview.gif`](demo/cube_wrench/demo_preview.gif), [`demo/cube_wrench/demo_wrench_arrows.mp4`](demo/cube_wrench/demo_wrench_arrows.mp4) (видно, кто держит/крутит), [`demo/arms_face_turn/demo_arms_face_turn.mp4`](demo/arms_face_turn/demo_arms_face_turn.mp4) (реальные две SO-ARM101 в ManiSkill: 90° и SUCCESS), [`demo/cube_wrench/learning_curves_honest_seed0.png`](demo/cube_wrench/learning_curves_honest_seed0.png), [`demo/cube_wrench/learning_curves_harsh.png`](demo/cube_wrench/learning_curves_harsh.png).
-
-## Two-robot suite на GPU (2026-11-21)
-
-Три coop-задачи (`CartPoleCoop-v0`, `PendulumPump-v0`, `TossCatch-v0`) переведены на батчевый
-GPU-бэкенд `mujoco_warp`: раньше suite был CPU-only, и квота пода (~7.65 CPU-ядер) делала
-400–1200-апдейтные прогоны часами. Подробности — [`PLAN.md`](PLAN.md), отчёт —
-[`docs/results-coop-suite.md`](docs/results-coop-suite.md).
-
-- **`callosum/experiments/coop_tasks/env_gpu.py`** (`CoopBatchGPU`): все `nworld` миров в одной
-  Warp `Model`/`Data`, control step (латентность, start-delay, односторонняя активация, 8
-  substeps, наблюдения, награда, success/failure, auto-reset) — на GPU, CUDA graph на control
-  step. `toss` — контактная физика (свободный мяч + MOCAP-ракетки): позы ракеток
-  интерполируются по substeps, контакты детектируются per-substep, счётчик передач сохранён.
-- **GPU — дефолт для coop** на Linux+CUDA (`--backend` по умолчанию `warp`; cube по-прежнему
-  CPU; без CUDA — warning и CPU-петля). CPU-бэкенд остаётся для parity/CI/мака.
-- **Parity:** 8/8 сценариев PASS; contact-free задачи совпадают с CPU на ~1e-6 (qpos/obs/reward),
-  toss — на ~1e-3 (float32-контакты); два одинаковых GPU-инстанса bit-identical.
-- **Throughput (A40, control steps/s, 256/1024/4096 миров, warp vs CPU):** cartpole
-  52k/179k/449k vs 9.9k/10.9k/10.9k (**5×/16×/41×**); pendulum 104k/400k/1412k vs
-  14.3k/13.8k/13.2k (**7×/29×/107×**); toss 37k/117k/276k vs 662/649/681 (**56×/181×/405×**).
-- **Обучение:** 1024 env × 64 rollout — cartpole 1.3–1.5 с/апдейт, pendulum 1.2–2.9 с, toss
-  4.9–5.3 с; оценка 1200 апдейтов: ~28 / ~41 / ~100 мин соответственно (CPU — часы).
-  GPU-eval на том же чекпоинте даёт ровно те же метрики, что CPU-eval.
-
-```bash
-# GPU-обучение coop (по умолчанию backend=warp на CUDA-хосте; на поде: /root/.callosum/venv/bin/python)
-python -m callosum.experiments.cube_wrench.train --task cartpole --num-envs 1024 \
-    --rollout-steps 64 --total-updates 400 --exp-name coop_cartpole_gpu_s0
-python -m callosum.experiments.cube_wrench.train --task toss --num-envs 1024 \
-    --rollout-steps 64 --total-updates 400 --exp-name coop_toss_gpu_s0
-# GPU-eval чекпоинта (те же метрики, что CPU-eval)
-python -m callosum.experiments.coop_tasks.eval --checkpoint runs/coop_cartpole_gpu_s0/latest.pt \
-    --input-mode none --episodes 128 --backend warp --num-envs 64 --out results_coop_cartpole_gpu.json
-# parity / throughput на поде
-python scripts/experiments/coop_tasks/check_coop_gpu_parity.py --task toss --controller oracle --steps 30
-python scripts/experiments/coop_tasks/bench_coop_gpu.py --nworld 256 1024 4096
-```
-
----
-
-## Структура репозитория (2026-11-21)
-
-Код организован по экспериментам; переиспользуемое — в общем пакете:
-
-```
-callosum/
-  common/                      # cli, ppo_core, categorical, checkpoint, nonfinite,
-                               # logging, diag, metrics, visibility, bijepa(+config/probe),
-                               # render_utils — без импорта симулятора на уровне модуля
-  experiments/
-    cube_wrench/               # reduced-куб: env(+gpu), logic, config, ppo_config,
-                               # train, vec_env, eval, render, oracle
-    coop_tasks/                # two-robot suite: base, cartpole, pendulum, toss_catch,
-                               # logic, config, oracle, vec_env (CPU), env_gpu (mujoco_warp),
-                               # eval
-    arm/                       # обе линии SO-ARM101: scene/layout/turntable/expert(s),
-                               # trainer, agent_obs, demos, bc; skills_* (skill-level),
-                               # face_turn_* + bc (joint-level legacy)
-  robots/so101_parallel_gripper.py
-  assets/so101_parallel_gripper/
-scripts/
-  experiments/{cube_wrench,coop_tasks,arm}/   # smoke/probe/collect/GPU-grid скрипты
-  analysis/                  # plot_wrench_curves, summarize_wrench_gpu
-  ops/                       # setup_server, update_server, cloud_resume_loop, diagnose_vulkan
-tests/
-  common/                    # общие юнит-тесты (ppo/metrics/bijepa/visibility/...)
-  experiments/{cube_wrench,coop_tasks,arm}/    # тесты по экспериментам
-```
-
-**Entry points:** `python -m callosum.experiments.cube_wrench.{train,eval,render}`, `python -m callosum.experiments.coop_tasks.{eval,render}`, `python -m callosum.experiments.arm.{trainer,bc,skills_eval}`, smoke-скрипты — `scripts/experiments/<experiment>/...`. План рефакторинга и финальное дерево: [`docs/refactor-plan.md`](docs/refactor-plan.md).
-
-## Two-robot coop suite на GPU (2026-11-21)
-
-Три простые задачи — `CartPoleCoop-v0`, `PendulumPump-v0`, `TossCatch-v0` — обучены **на GPU**
-(`mujoco_warp`, batched `CoopBatchGPU`, 256 envs; parity CPU↔GPU PASS, ускорение 5–405×). Протокол:
-IPPO, `none`/`oracle`/`predicted` (Bi-JEPA), 3 сида × 3 held-out базы × 128 эпизодов. Итог:
-cart-pole none **0.957** / oracle 0.909 / pred 0.459; pendulum **0.974** / 0.975 / 0.976;
-toss (после фикса правила передач) **0.966** / 0.923 / 0.939. На простых задачах Bi-JEPA не даёт
-выигрыша (реактивная достаточность), но задача/инфраструктура готовы для стресс-тестов.
-Демо: `demo/coop/cartpole/demo_cartpole_policy_vs_oracle.mp4`, `demo/coop/pendulum/demo_pendulum_policy_vs_oracle.mp4`,
-`demo/coop/toss/demo_toss_policy_vs_oracle.mp4` (+ attempts и GIF). Полный отчёт:
-[`docs/results-coop-suite.md`](docs/results-coop-suite.md).
-
-## Содержание
-
-- [Идея](#идея)
-- [Цель](#цель)
-- [Задачи](#задачи)
-- [Теоретическая часть](#теоретическая-часть)
-- [Практическая часть](#практическая-часть)
-- [Результаты](#результаты)
-- [Выводы](#выводы)
-- [Заключение](#заключение)
-
-## Идея
-
-Две робо-руки **SO-ARM101** (открытая 5-DOF рука, LeRobot / TheRobotStudio) с [параллельным захватом Robonine](https://github.com/roboninecom/SO-ARM100-101-Parallel-Gripper) — каждая как отдельный **агент** — учатся совместно собирать кубик Рубика, координируясь **децентрализованно**: у агента только своё наблюдение, без центрального контроллера и без явного канала связи на исполнении. Механизм координации — **Bi-JEPA**: каждый агент по своему наблюдению предсказывает *латентное состояние партнёра* (в духе Joint-Embedding Predictive Architecture) и на этом строит своё действие. «Bi» — оба агента симметрично моделируют друг друга.
-
-Подробнее → [`docs/thesis/01-idea-goals.md`](docs/thesis/01-idea-goals.md).
-
-## Цель
-
-Разработать и экспериментально проверить **JEPA-подход к децентрализованной координации двух манипуляторов** (не-реконструктивное латентное предсказание партнёра) на задаче бимануальной манипуляции, с переносом sim2real на реальные SO-ARM101 — и показать его преимущество над реконструктивными/дистилляционными подходами к моделированию партнёра.
-
-Обоснование и заострение вклада (область оказалась активной) → [`docs/thesis/02-related-work.md`](docs/thesis/02-related-work.md).
-
-## Задачи
-
-1. GPU-симуляция двух SO-ARM101 с параллельным захватом в ManiSkill; модель кубика (turntable-абстракция → гибридная артикуляция).
-2. Децентрализованный MARL-бейзлайн (IPPO / MAPPO) на бимануальной задаче.
-3. Bi-JEPA: энкодер наблюдений + предсказатель латента партнёра; интеграция в политику.
-4. Ablation *oracle / predicted / no-partner* + сравнение с teammate-бейзлайнами (реконструктивный, дистилляционный).
-5. Зрение (V-JEPA) и перенос sim2real на реальные SO-ARM101 (сейчас фокус только на симуляции, реальное железо скорее всего не используется).
-6. Сведение результатов, выводы.
-
-## Теоретическая часть
-
-- Обзор литературы и позиционирование новизны → [`docs/thesis/02-related-work.md`](docs/thesis/02-related-work.md)
-- Метод: формулировка Bi-JEPA + MARL-постановка → [`docs/thesis/03-method-bijepa.md`](docs/thesis/03-method-bijepa.md)
-- Постановка задачи, начальные условия и схема валидации (формальная постановка + метрики и критерии) → [`docs/thesis/06-formalization.md`](docs/thesis/06-formalization.md)
-
-## Практическая часть
-
-- Дизайн экспериментов (задача, среда, obs/action/reward, ablation, бейзлайны, метрики) → [`docs/thesis/04-experiment-design.md`](docs/thesis/04-experiment-design.md)
-- Стек, железо, окружение → [`docs/thesis/05-stack-environment.md`](docs/thesis/05-stack-environment.md) и [`docs/setup.md`](docs/setup.md)
+Три линии: reduced-модель `CubeWrench-v0` (куб с активным слоем, непрерывные моменты),
+two-robot coop-suite (`CartPoleCoop-v0`, `PendulumPump-v0`, `TossCatch-v0`) и линия рук
+SO-ARM101 (skill-level MARL, скриптовый conductor плюс обучаемые примитивы).
 
 ## Результаты
 
-_TBD — по мере получения._
+### Reduced-модель CubeWrench-v0
 
-## Выводы
+Held-out протокол: 128 эпизодов на три набора проверочных сидов, три обучающих сида.
 
-_TBD._
+| пресет | none | oracle | predicted (Bi-JEPA) |
+| --- | --- | --- | --- |
+| default | 1.000 | 0.901 | 0.932 |
+| harsh | 0.839 | 0.969 | – |
 
-## Заключение
+На default асимптотического разрыва нет: куб и его динамика сами выдают партнёра. На harsh
+полная информация даёт +0.13, но это скорость обучения и устойчивость, а не потолок. Bi-JEPA
+в этой конфигурации не обгоняет `none`.
 
-_TBD._
+### Coop-suite на GPU (без задержки)
+
+Те же три режима, IPPO, 3 сида × 3 базы × 128 эпизодов.
+
+| задача | none | oracle | predicted |
+| --- | --- | --- | --- |
+| cart-pole | 0.957 | 0.909 | 0.459 |
+| pendulum | 0.974 | 0.975 | 0.976 |
+| toss | 0.966 | 0.923 | 0.939 |
+
+При свежих наблюдениях разрыв `oracle − none` около нуля или отрицателен: задачи реактивно
+достаточны.
+
+### Задержка наблюдения (E4)
+
+Детерминированная задержка всего вектора наблюдения на `K` control steps (1 шаг = 0.04 с,
+`--obs-delay-steps`). При `K = 0` поведение прежнее.
+
+| задача | K | none | oracle | predicted | oracle − none |
+| --- | --- | --- | --- | --- | --- |
+| cart-pole | 0 | 0.957 | 0.909 | 0.459 | −0.048 |
+| cart-pole | 1 | 0.783 | 0.695 | 0.482 | −0.088 |
+| cart-pole | 2 | 0.273 | 0.636 | 0.113 | **+0.364** |
+| cart-pole | 3 | 0.037 | 0.115 | 0.084 | +0.078 |
+| toss | 0 | 0.966 | 0.923 | 0.939 | −0.043 |
+| toss | 2 | 0.864 | 0.857 | 0.796 | −0.007 |
+| toss | 4 | 0.804 | 0.716 | 0.611 | −0.088 |
+
+Главный положительный результат: при задержке 0.08 с на неустойчивой задаче знание партнёра
+даёт +0.36 (0.636 против 0.273). На баллистическом toss задержка ничего не меняет – граница
+применимости. Bi-JEPA и здесь ниже `none`, в том числе при `history_len = 4`.
+
+### Стыковка со скрытым намерением (E5)
+
+Аналитическая 2D-задача на чистом torch (`--task docking`): два корабля, у каждого свой причал
+из четырёх, чужой причал не наблюдается.
+
+| вариант | none | oracle | predicted | oracle − none |
+| --- | --- | --- | --- | --- |
+| скорость партнёра видна | 0.883 | 0.669 | 0.227 | −0.214 |
+| скорость скрыта | 0.411 | 0.896 | 0.092 | **+0.485** |
+
+Скрытый причал сам по себе намерения не скрывает: партнёр летит к нему по прямой, и скорость
+выдаёт цель. Когда скорость убрана из наблюдения, разрыв становится большим (+0.485), то есть
+ценность знания о партнёре определяется режимом наблюдения, а не задачей. Bi-JEPA разрыв не
+закрывает.
+
+### Линия рук
+
+Скриптовый conductor и обучаемые примитивы для поворота грани. Обученная BC-политика на один
+поворот `U` даёт 0.719 на 64 эпизодах (conductor – 1.000). R-гейт для полного `R` – 0.60 на
+10 env и 320 решениях; провалы разложены на дрейф после флипа (до +3 см) и непосаженный куб
+(висит на 6–7 см, release добавляет 5–7 см). Полный `R U R' U'` и Bi-JEPA на многоходовом плане
+заблокированы до фикса посадки.
+
+Диагностика посадки показала точную причину: команда кисти постоянна (горизонтальная поза), а
+wrist-roll сервопривод под нагрузкой зажатого куба ползёт примерно 0.024 рад за 100 субшагов,
+то есть упирается в момент, а не в планировщик. Два фикса проверены на гейте и откачены:
+горизонтальная цель descend дала 0.50 против базы 0.60, а «сначала опустить куб на стол» – 4
+успеха на 8 завершившихся эпизодов (прогон остановлен), тоже не лучше базы.
+
+### Bi-JEPA: что известно
+
+Латент информативен: линейная проба предсказывает по нему состояние партнёра с R² 0.79.
+Но во всех ячейках `predicted` уступает `none`, а «закрытая доля»
+`(S_pred − S_none) / (S_oracle − S_none)` отрицательна (−0.44 на cart-pole K=2, −0.66 в
+стыковке). Причины разобраны в отчёте и в `docs/research-report.md`: латент – детерминированная
+функция собственного наблюдения; в режиме задержки он запаздывает вместе с наблюдением;
+энкодер и предиктор учатся одновременно с политикой, без фазы предобучения. Решающая проверка –
+предобучение Bi-JEPA на роллаутах с заморозкой энкодера; для неё в тренер добавлен ключ
+`--bijepa-freeze-after`.
+
+## Инфраструктура
+
+- GPU-бэкенд coop-suite (`mujoco_warp`, batched `CoopBatchGPU`): 5–405× по throughput против CPU,
+  parity CPU↔GPU проверен (1e-6 для бесконтактных задач, 1e-3 для toss).
+- Детерминированная задержка наблюдения: общий буфер `callosum/common/obs_delay.py` плюс
+  зеркальный torch-буфер в GPU-бэкенде.
+- `Docking-v0`: аналитическая задача на чистом torch, четыре причала, приватный причал на
+  корабль, вариант `--no-docking-observe-partner-velocity` (11 из 17 полей наблюдения).
+- `--bijepa-freeze-after N`: заморозка энкодера и предиктора после N апдейтов.
+- Диагностика рук: `scripts/experiments/arm/probe_seat_descent.py` (таблица высоты куба, дрейфа,
+  wrist-pitch и командного угла) и `scripts/experiments/arm/run_gate.sh` (гейт, seat, полный
+  план одной командой на поде).
+
+## Структура репозитория
+
+```
+callosum/
+  common/            cli, ppo_core, checkpoint, logging, metrics, visibility,
+                     bijepa(+config/probe), obs_delay, render_utils
+  experiments/
+    cube_wrench/     reduced-куб: env(+gpu), logic, ppo_config, train, eval, oracle
+    coop_tasks/      coop-suite: base, cartpole, pendulum, toss_catch, env_gpu, eval
+    docking/         Docking-v0: logic, config, env, eval
+    arm/             обе линии SO-ARM101: scene, layout, expert, trainer, skills_*,
+                     bc, demos, диагностические скрипты
+  robots/            SO-ARM101 с параллельным захватом
+  assets/            URDF и меши
+scripts/
+  experiments/       smoke, probe, collect, GPU-сетки по экспериментам
+  analysis/          сводки и графики
+  ops/               настройка сервера и пода, pod_job.sh
+tests/               юнит-тесты по пакетам
+```
+
+Публичные entry points: `python -m callosum.experiments.cube_wrench.{train,eval}`, `python -m
+callosum.experiments.coop_tasks.eval`, `python -m callosum.experiments.arm.{trainer,bc,skills_eval}`.
+
+## Запуск
+
+Окружение и сервер описаны в `docs/setup.md` и `docs/server-runbook.md`. На Mac доступны только
+`ruff` и юнит-тесты; все прогоны обучения, оценки и демо выполняются на GPU-поде через
+`scripts/ops/pod_job.sh` (без циклов ожидания и без запусков на ноутбуке).
+
+```bash
+make dev                 # macos: uv sync --extra train --extra dev
+uv run ruff check . && uv run ruff format --check .
+uv run pytest -q
+
+# GPU: обучение с задержкой наблюдения (cart-pole, K=2)
+python -m callosum.experiments.cube_wrench.train --task cartpole --backend warp \
+    --num-envs 256 --total-updates 400 --obs-delay-steps 2 --partner-mode none
+
+# GPU: стыковка без скорости партнёра
+python -m callosum.experiments.cube_wrench.train --task docking --backend warp \
+    --num-envs 256 --total-updates 300 --no-docking-observe-partner-velocity \
+    --partner-mode oracle
+```
+
+## Документация
+
+- `docs/research-report.md` – текст отчёта НИР (зеркало DOCX/PDF, которые лежат локально).
+- `docs/results-wrench-cube.md` – reduced-модель.
+- `docs/results-coop-suite.md` – coop-suite, toss, occluded-toss.
+- `docs/results-obs-delay.md` – задержка наблюдения, свип K, график.
+- `docs/results-docking.md` – Docking-v0, оба варианта.
+- `docs/results-arm-skill-e1.md`, `docs/results-arm-flip-fix.md` – линия рук и диагностика посадки.
+- `docs/results-wrench-bridge.md`, `docs/results-arm-bijepa-e1.md` – мост reduced→arms и E1.
+- `PLAN.md` – история решений и статусы шагов; `HANDOVER.md` – состояние на конец сессии.
+- `docs/thesis/` – исходники глав диплома; `docs/setup.md`, `docs/server-runbook.md`,
+  `docs/pod-jobs.md` – окружение и запуск на поде.
+
+## Ограничения и дальнейшие шаги
+
+- Три обучающих сида: разрыв устойчив по знаку (3/3 на ключевых ячейках), но 95% интервал
+  широкий, статистической значимости нет. Это направление эффекта, а не доказанная величина.
+- Физика упрощённая, переноса на реальные руки пока нет.
+- Bi-JEPA в текущей реализации не даёт выигрыша; открытый вопрос – фаза предобучения и
+  заморозка энкодера (`--bijepa-freeze-after`), затем более длинная история и подбор `aux_coef`.
+- Линия рук упирается в момент wrist-roll под нагрузкой; варианты – разгрузка куба о стол перед
+  доворотом, осознанное изменение лимита сустава или переделка флипа без ухода кисти на 90°.
