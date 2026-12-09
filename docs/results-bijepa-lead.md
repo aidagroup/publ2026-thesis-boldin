@@ -56,7 +56,3 @@
 1. Наблюдение научного руководителя верно: без исправления догадка описывала прошлое. Теперь это измерено.
 2. Работает только lead=K+1 (цель «на шаг вперёд»): плюс к обеим задачам, на toss догадка догнала читера.
 3. По заявленным до эксперимента критериям успеха — не достигнуто: на cartpole догадка всё ещё хуже «без догадки». Причины и следующий шаг: больше истории и дольше обучение при lead=K+1, плюс линейный контроль «это польза JEPA или просто польза цели в будущее».
-
-Протокол: 3 сида, 256 сред, cartpole 400 апдейтов, toss 250, тест 128 эпизодов × 3 набора.
-
-Воспроизведение (под, GPU): обучение — `python -m callosum.experiments.cube_wrench.train --task cartpole --obs-delay-steps 2 --partner-mode none --use-bijepa --bijepa-target-lead 3 --backend warp --device cuda --num-envs 256 --rollout-steps 64 --total-updates 400 --eval-every 50 --eval-episodes 32 --eval-envs 32 --seed 0 --exp-name lgrid_cartpole_K2_l3_s0 --runs-dir runs`; тест — `python -m callosum.experiments.coop_tasks.eval --checkpoint runs/lgrid_cartpole_K2_l3_s0/latest.pt --input-mode predicted --backend warp --device cuda --episodes 128 --seed 0`; проба — `scripts/analysis/probe_latent_staleness.py --collect --checkpoint ... --num-envs 32 --steps 500` затем `--stream ...`. Остальные ячейки отличаются только задачей, задержкой и lead. Код: ветка `step/2.5-bijepa-target-lead`.
