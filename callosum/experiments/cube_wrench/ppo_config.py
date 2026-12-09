@@ -361,6 +361,24 @@ class WrenchPPOConfig:
     history_len: int = 1
     """Length `K` of the own observation/latent history window feeding the partner predictor
     (`1` = the current latent only; `K > 1` uses a rolling window, reset at episode ends)."""
+    bijepa_target_lead: int = 0
+    """Lead of the Bi-JEPA auxiliary target, in control steps (`predicted` only).
+
+    The auxiliary target of a window at rollout step `t` is the partner's observation at
+    `t + bijepa_target_lead` instead of the synchronous last step of the same window. `0`
+    (the default) is the original behaviour -- a synchronous target, element-wise identical
+    pairs. A positive lead trains anticipation; pairs whose horizon crosses an episode end
+    (a `done` of that env in `(t, t + lead]`, see `compute_advantages`' `dones` convention)
+    and the rollout tail without `lead` future steps are masked out. Under the observation
+    delay `K` the WHOLE stream is delayed, so relative to the CURRENT control step `t` the
+    target's true offset is `lead - K` control steps (`lead = K` targets the true present,
+    `lead = K + 1` anticipates one step); relative to the window's last -- already delayed --
+    frame the offset is plainly `lead`. The meaningful sweep is `lead in {K, K + 1}`
+    (PLAN.md "Bi-JEPA lead-цель"). The field is part of the checkpoint config; resuming a
+    checkpoint saved before it existed continues with the default `0`. Only the auxiliary
+    target moves: the policy input and the env are unchanged, so old checkpoints stay
+    bit-for-bit compatible.
+    """
     aux_coef: float = 0.1
     """Weight of the Bi-JEPA auxiliary loss added to the trainer's objective each update."""
     bijepa_freeze_after: int = 0
@@ -523,6 +541,11 @@ class WrenchPPOConfig:
             raise ValueError(
                 f"bijepa_freeze_after must be >= 0 (0 disables freezing), got "
                 f"{self.bijepa_freeze_after}"
+            )
+        if self.bijepa_target_lead < 0:
+            raise ValueError(
+                f"bijepa_target_lead must be >= 0 (0 keeps the synchronous target), got "
+                f"{self.bijepa_target_lead}"
             )
         # Delegates the latent/history/EMA/regulariser validation to the Bi-JEPA config, so an
         # invalid value is rejected here (before the trainer builds the module).

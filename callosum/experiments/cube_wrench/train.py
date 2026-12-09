@@ -39,7 +39,9 @@ wrench-specific contract around them:
   its partner's latent from its OWN observation history (`LatentInputBuilder` ->
   `BiJEPA.encode` + `BiJEPA.predict_partner`, no partner observation), so the policy is still
   trained on a decentralised input. The Bi-JEPA encoder/predictor are trained by an auxiliary
-  latent MSE + VICReg terms (`compute_aux_loss`, EMA target, stop-gradient) with their own
+  latent MSE + VICReg terms (`compute_aux_loss`, EMA target, stop-gradient; the target
+  observation can be shifted `bijepa_target_lead` control steps into the same-episode future,
+  `bijepa_lead_pairs`) with their own
   Adam optimizer, `aux_coef * loss` per update, then `update_target()`; the trainer logs
   `aux/*`, `latent/std`, `latent/effective_rank` and a held-out linear-probe quality of `ẑ_j`
   (`callosum.common.bijepa_probe.ridge_probe`);
@@ -524,6 +526,8 @@ def compute_aux_loss(
     cfg: WrenchPPOConfig,
     obs_hist_a: torch.Tensor,
     obs_hist_b: torch.Tensor,
+    target_obs_a: torch.Tensor | None = None,
+    target_obs_b: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Weighted Bi-JEPA auxiliary loss over one rollout batch, both directions.
 
@@ -537,6 +541,13 @@ def compute_aux_loss(
         cfg: The run config (only `aux_coef` is read here).
         obs_hist_a: Holder own-observation history `(B, K, obs_dim)` of the rollout.
         obs_hist_b: Rotator own-observation history `(B, K, obs_dim)` of the rollout.
+        target_obs_a: Observation the direction-a target is encoded from, `(B, obs_dim)`;
+            with `bijepa_target_lead > 0` this is the partner's observation `lead` control
+            steps after the window (same episode, `bijepa_lead_pairs`). A 3-D tensor is used
+            via `BiJEPA.forward`'s last-slot rule (passing the partner's own window
+            reproduces the synchronous target); `None` (default) uses the window's last
+            slot, i.e. the original synchronous target.
+        target_obs_b: Same for direction b (the rotator predicts the holder).
 
     Returns:
         A flat tensor dict: `loss` = `aux_coef * (mse + var + cov)` (the tensor to
@@ -544,21 +555,29 @@ def compute_aux_loss(
         per-direction latents MSE, and the per-direction online self latents, predictions and
         stop-grad targets (`z_self_*`, `z_pred_*`, `z_target_*`) for the logger/probe.
     """
-    out = bijepa.forward_both(obs_hist_a, obs_hist_b)
-    a, b = out["a"], out["b"]
+    # `forward_both` averages the two directions; the targets are passed per direction so a
+    # positive `bijepa_target_lead` can point them at future partner observations without
+    # touching `callosum.common.bijepa` (its `forward` already documents "caller puts the
+    # t+k observation in the last slot" -- a 2-D input is used as-is).
+    target_a = obs_hist_b if target_obs_a is None else target_obs_a
+    target_b = obs_hist_a if target_obs_b is None else target_obs_b
+    out_a = bijepa.forward(obs_hist_a, target_a, agent=0)
+    out_b = bijepa.forward(obs_hist_b, target_b, agent=1)
+    loss = 0.5 * (out_a["loss"] + out_b["loss"])
+    loss_pred = 0.5 * (out_a["loss_pred"] + out_b["loss_pred"])
     return {
-        "loss": cfg.aux_coef * out["loss"],
-        "mse": 0.5 * (a["loss_pred"] + b["loss_pred"]),
-        "var": 0.5 * (a["loss_var"] + b["loss_var"]),
-        "cov": 0.5 * (a["loss_cov"] + b["loss_cov"]),
-        "mse_a": a["loss_pred"],
-        "mse_b": b["loss_pred"],
-        "z_self_a": a["z_self"],
-        "z_self_b": b["z_self"],
-        "z_pred_a": a["z_partner_pred"],
-        "z_pred_b": b["z_partner_pred"],
-        "z_target_a": a["z_partner_target"],
-        "z_target_b": b["z_partner_target"],
+        "loss": cfg.aux_coef * loss,
+        "mse": loss_pred,
+        "var": 0.5 * (out_a["loss_var"] + out_b["loss_var"]),
+        "cov": 0.5 * (out_a["loss_cov"] + out_b["loss_cov"]),
+        "mse_a": out_a["loss_pred"],
+        "mse_b": out_b["loss_pred"],
+        "z_self_a": out_a["z_self"],
+        "z_self_b": out_b["z_self"],
+        "z_pred_a": out_a["z_partner_pred"],
+        "z_pred_b": out_b["z_partner_pred"],
+        "z_target_a": out_a["z_partner_target"],
+        "z_target_b": out_b["z_partner_target"],
     }
 
 
@@ -624,6 +643,8 @@ def aux_update(
     cfg: WrenchPPOConfig,
     obs_hist_a: torch.Tensor,
     obs_hist_b: torch.Tensor,
+    target_obs_a: torch.Tensor | None = None,
+    target_obs_b: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """One Bi-JEPA auxiliary optimiser step + EMA target update; returns logged scalars.
 
@@ -636,6 +657,11 @@ def aux_update(
         cfg: The run config (`aux_coef`, `max_grad_norm`).
         obs_hist_a: Holder own-observation history `(B, K, obs_dim)` of the rollout.
         obs_hist_b: Rotator own-observation history `(B, K, obs_dim)` of the rollout.
+        target_obs_a: Optional per-direction target observation (`compute_aux_loss`); `None`
+            keeps the synchronous target (the window's last step). The `aux/probe/wrench_*`
+            probes stay on the windows either way, so they remain comparable across leads;
+            `aux/probe/latent_*` regresses on `z_target_*` and therefore moves with the lead
+            (by design).
 
     Returns:
         TensorBoard-ready floats: `aux/loss`, `aux/mse`, `aux/var`, `aux/cov`, the
@@ -645,7 +671,7 @@ def aux_update(
     Raises:
         FloatingPointError: if a loss/metric is not finite (same guard as the PPO step).
     """
-    terms = compute_aux_loss(bijepa, cfg, obs_hist_a, obs_hist_b)
+    terms = compute_aux_loss(bijepa, cfg, obs_hist_a, obs_hist_b, target_obs_a, target_obs_b)
     optimizer.zero_grad(set_to_none=True)
     terms["loss"].backward()
     nn.utils.clip_grad_norm_(bijepa.trainable_parameters(), cfg.max_grad_norm)
@@ -676,6 +702,60 @@ def aux_update(
     metrics["latent/effective_rank"] = stats["eff_rank"]
     metrics.update(probe_predictions(terms, obs_hist_a, obs_hist_b, cfg.action_size))
     return metrics
+
+
+def bijepa_lead_pairs(
+    obs_hist_buf: list[torch.Tensor],
+    obs_env_buf: list[torch.Tensor],
+    dones: torch.Tensor,
+    lead: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+    """Masked window/target pairs of one rollout for the Bi-JEPA auxiliary loss.
+
+    A pair is `(window at t, partner observation at t + lead)`. It survives only when the
+    horizon stays inside one episode and inside the rollout:
+
+    * the rollout tail without `lead` future steps is dropped (`t >= steps - lead`);
+    * a pair crossing an episode end is dropped: with the trainer's `dones` convention
+      (`dones[s]` is the done flag BEFORE step `s`, see `compute_advantages` -- a reset at
+      the end of step `s - 1` shows up at `dones[s]`), the horizon `(t, t + lead]` must
+      contain no done of that env, i.e. `dones[t + 1 .. t + lead] == 0`.
+
+    `lead = 0` selects every row in the plain flattening order with the target equal to the
+    window's last slot, which is element-wise the original synchronous behaviour.
+
+    Args:
+        obs_hist_buf: Per-agent own-observation windows `[a, b]`, each
+            `(steps, num_envs, history_len, obs_dim)` (the rollout's `obs_hist_buf`).
+        obs_env_buf: Per-agent raw env observations `[a, b]`, each `(steps, num_envs,
+            obs_dim)`; row `t` is the observation the windows at `t` end on.
+        dones: `(steps, num_envs)` done flags of the rollout (float 0/1).
+        lead: Target lead in control steps (`cfg.bijepa_target_lead`, `>= 0`).
+
+    Returns:
+        `(hist_a, hist_b, target_obs_a, target_obs_b, n_candidates)` -- the surviving
+        windows `(N, K, obs_dim)`, the per-direction target observations `(N, obs_dim)`
+        (direction a's target is agent b's observation at `t + lead` and vice versa) and the
+        number of candidate pairs the mask selected from -- or `None` when no pair survives
+        (the caller warns and skips the auxiliary step).
+    """
+    if lead < 0:
+        raise ValueError(f"lead must be >= 0, got {lead}")
+    steps, num_envs = dones.shape
+    future_steps = steps - lead
+    if future_steps <= 0:
+        return None
+    pair_mask = torch.ones(future_steps, num_envs, dtype=torch.bool, device=dones.device)
+    for offset in range(1, lead + 1):
+        # dones[t + offset] == 1 ends the episode between the window at t and its target.
+        pair_mask &= dones[offset : offset + future_steps] == 0.0
+    if not bool(pair_mask.any()):
+        return None
+    hist_a = obs_hist_buf[0][:future_steps][pair_mask]
+    hist_b = obs_hist_buf[1][:future_steps][pair_mask]
+    target_a = obs_env_buf[1][lead:][pair_mask]
+    target_b = obs_env_buf[0][lead:][pair_mask]
+    return hist_a, hist_b, target_a, target_b, future_steps * num_envs
 
 
 # --- checkpoints --------------------------------------------------------------------------
@@ -1187,7 +1267,9 @@ def train(
       are typed loosely here so the training function itself does not import the simulator
       (only `run()` does). Under `predicted` every rollout step also builds the policy input
       `[own observation, ẑ_partner]` from the own-observation history, and every update takes
-      one Bi-JEPA auxiliary step (`--bijepa-freeze-after N` stops the auxiliary training after
+      one Bi-JEPA auxiliary step on the masked window/target pairs (`--bijepa-target-lead`
+      shifts the target into the same-episode future, `--bijepa-freeze-after N` stops the
+      auxiliary training after
     N updates and keeps the frozen `ẑ_partner` input); the checkpoints then carry the module
     and its optimizer too.
 
@@ -1273,7 +1355,8 @@ def train(
     if bijepa is not None:
         print(
             f"Bi-JEPA: latent_dim {cfg.latent_dim} | history_len {cfg.history_len} | "
-            f"aux_coef {cfg.aux_coef} | ema_momentum {cfg.ema_momentum} | "
+            f"aux_coef {cfg.aux_coef} | target_lead {cfg.bijepa_target_lead} | "
+            f"ema_momentum {cfg.ema_momentum} | "
             f"var_weight {cfg.var_weight} | cov_weight {cfg.cov_weight} | "
             f"predictor {cfg.bijepa_config().history_aggregator}",
             flush=True,
@@ -1308,11 +1391,27 @@ def train(
         if bijepa is not None
         else None
     )
+    # Raw env observation of each role per step, `(rollout_steps, num_envs, obs_dim)`: the
+    # aux lead targets read the PARTNER's row at `t + bijepa_target_lead` from here (its
+    # window's last slot holds the same values; the explicit buffer keeps window and target
+    # roles apart, see `bijepa_lead_pairs`).
+    obs_env_buf = (
+        [torch.zeros((steps, num_envs, cfg.env_obs_size), device=device) for _ in agent_keys]
+        if bijepa is not None
+        else None
+    )
     builder = (
         LatentInputBuilder(bijepa, device, agent_keys=agent_keys) if bijepa is not None else None
     )
 
     stop_requested = False
+    lead_gap_warned = False
+    """Whether the "no same-episode pair within the lead" warning has already printed.
+
+    A lead that stays longer than the episode budget masks EVERY pair of every update; the
+    warning is printed once (first occurrence), later dead updates only log `aux/pairs=0`
+    so the curve shows the gap without spamming the log.
+    """
 
     def request_stop(signum: int, frame: object) -> None:
         nonlocal stop_requested
@@ -1353,6 +1452,10 @@ def train(
                     obs_buf[index][step] = inputs_t[name]
                     if obs_hist_buf is not None and builder is not None:
                         obs_hist_buf[index][step] = builder.history[name]
+                        # Row `t` of the raw buffer is the observation the window at `t`
+                        # ends on (the builder's last slot holds the same values); the aux
+                        # lead targets read the partner's row at `t + lead` from here.
+                        obs_env_buf[index][step] = obs_t[name]
                     action, logprob, _, value = policy.get_action_and_value(inputs_t[name])
                     act_buf[index][step] = action
                     logprob_buf[index][step] = logprob
@@ -1373,6 +1476,15 @@ def train(
                 # observation is `result.final_obs` (the auto-reset already replaced it in
                 # `result.obs`). Under `predicted` its policy input rolls the own-observation
                 # history one more step with that final observation.
+                #
+                # NOTE(bijepa-lead, PLAN.md "Bi-JEPA lead-цель" decision 3): `final_obs` is
+                # intentionally NOT delayed (the envs never pass it through the observation
+                # delay buffer), and the window rolled onto it mixes frames -- its tail holds
+                # observations fresher than the training windows of this rollout (and fresher
+                # than the agent's delayed policy input). This frame mixing in the
+                # truncation bootstrap is deliberate and stays as is: only time-limit
+                # truncations bootstrap here, and pinning the exact fresher-frame semantics
+                # is a unit test (`test_final_obs_bootstrap_...`). Do NOT "fix" it silently.
                 final_obs_t = _to_torch(result.final_obs, device)
                 with torch.no_grad():
                     final_inputs = (
@@ -1429,14 +1541,41 @@ def train(
         # --- Bi-JEPA auxiliary update (`predicted`) ------------------------------------
         aux_metrics: dict[str, float] = {}
         aux_active = (
-            bijepa is not None and bijepa_optimizer is not None and obs_hist_buf is not None
+            bijepa is not None
+            and bijepa_optimizer is not None
+            and obs_hist_buf is not None
+            and obs_env_buf is not None
         )
         if aux_active and should_update_bijepa(cfg, update):
-            hist_a = obs_hist_buf[0].reshape(-1, cfg.history_len, cfg.env_obs_size)
-            hist_b = obs_hist_buf[1].reshape(-1, cfg.history_len, cfg.env_obs_size)
-            aux_metrics = aux_update(bijepa, bijepa_optimizer, cfg, hist_a, hist_b)
-            for tag, value in aux_metrics.items():
-                logger.log(tag, value, global_step)
+            pairs = bijepa_lead_pairs(obs_hist_buf, obs_env_buf, dones, cfg.bijepa_target_lead)
+            if pairs is None:
+                if not lead_gap_warned:
+                    print(
+                        "WARNING: no same-episode transition within the target lead "
+                        f"({cfg.bijepa_target_lead}) for the Bi-JEPA aux loss; skipping the "
+                        "auxiliary update",
+                        flush=True,
+                    )
+                    lead_gap_warned = True
+                logger.log("aux/pairs", 0.0, global_step)
+            else:
+                hist_a, hist_b, target_a, target_b, n_candidates = pairs
+                aux_metrics = aux_update(
+                    bijepa,
+                    bijepa_optimizer,
+                    cfg,
+                    hist_a,
+                    hist_b,
+                    target_obs_a=target_a,
+                    target_obs_b=target_b,
+                )
+                for tag, value in aux_metrics.items():
+                    logger.log(tag, value, global_step)
+                if cfg.bijepa_target_lead > 0:
+                    # Fraction of the candidate windows whose lead target survived the
+                    # same-episode/tail mask (always 1.0 at lead 0, so it is not logged
+                    # there and the old runs' metric sets stay unchanged).
+                    logger.log("aux/pairs", hist_a.shape[0] / n_candidates, global_step)
         elif aux_active and update == cfg.bijepa_freeze_after + 1:
             print(f"Bi-JEPA frozen after {cfg.bijepa_freeze_after} updates", flush=True)
 

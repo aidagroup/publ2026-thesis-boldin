@@ -28,10 +28,11 @@ torch = pytest.importorskip("torch")
 from callosum.common.bijepa_probe import ridge_probe
 from callosum.experiments.cube_wrench import train as wrench_ppo
 from callosum.experiments.cube_wrench.logic import AGENT_KEYS, obs_size
-from callosum.experiments.cube_wrench.ppo_config import INPUT_MODES, WrenchPPOConfig
+from callosum.experiments.cube_wrench.ppo_config import INPUT_MODES, WrenchPPOConfig, parse_args
 from callosum.experiments.cube_wrench.train import (
     LatentInputBuilder,
     aux_update,
+    bijepa_lead_pairs,
     check_checkpoint_compat,
     compute_aux_loss,
     config_from_payload,
@@ -294,6 +295,34 @@ def test_builder_resets_the_history_window_at_episode_boundaries() -> None:
     builder.history_inputs(next_obs)
     for name in AGENT_KEYS:
         assert torch.allclose(before[name], builder.history[name])
+
+
+def test_final_obs_bootstrap_inputs_use_the_fresh_final_frame_without_committing() -> None:
+    """Pin of PLAN.md "Bi-JEPA lead-цель" decision 3 (truncation-bootstrap frame mixing).
+
+    `final_obs` is intentionally NOT delayed and `history_inputs(final_obs)` rolls it onto
+    the history as the FRESHEST frame, so the bootstrap window's tail is fresher than the
+    rollout's training windows. This mixed-frame semantics is deliberate (documented at the
+    truncation branch of `train()`); the test pins it WITHOUT changing it.
+    """
+    torch.manual_seed(0)
+    cfg = _cfg(latent_dim=8, history_len=2)
+    bijepa = make_bijepa(cfg)
+    assert bijepa is not None
+    builder = LatentInputBuilder(bijepa)
+    obs0 = {name: torch.randn(2, cfg.env_obs_size) for name in AGENT_KEYS}
+    obs1 = {name: torch.randn(2, cfg.env_obs_size) for name in AGENT_KEYS}
+    builder.reset(obs0)
+    builder.step(obs1, torch.zeros(2))
+    final_obs = {name: torch.randn(2, cfg.env_obs_size) for name in AGENT_KEYS}
+    inputs = builder.history_inputs(final_obs)
+    for name in AGENT_KEYS:
+        # The hypothetical final observation is the input's own part verbatim: the freshest
+        # frame sits in the window's last slot (never a delayed/stale copy).
+        assert torch.allclose(inputs[name][:, : cfg.env_obs_size], final_obs[name])
+        # ... and it was not committed: the stored history still ends at the previous
+        # observation, i.e. the training windows stay one frame staler than the bootstrap.
+        assert torch.allclose(builder.history[name][:, -1, :], obs1[name])
 
 
 # --- (d) checkpoint roundtrip and compatibility checks ------------------------------------
@@ -572,3 +601,279 @@ def test_checkpoint_config_matches_the_dataclass_fields() -> None:
     assert saved["aux_coef"] == 0.1
     assert saved["ema_momentum"] == 0.99
     assert saved["var_weight"] == 1.0 and saved["cov_weight"] == 0.04
+
+
+# --- (g) the `bijepa_target_lead` targets (PLAN.md "Bi-JEPA lead-цель", Этап 2) ------------
+
+
+def test_bijepa_target_lead_validation_and_cli_flag() -> None:
+    """`bijepa_target_lead` defaults to 0, parses from `--bijepa-target-lead`, rejects < 0."""
+    assert WrenchPPOConfig().bijepa_target_lead == 0
+    assert _cfg(bijepa_target_lead=2).bijepa_target_lead == 2
+    with pytest.raises(ValueError, match="bijepa_target_lead"):
+        WrenchPPOConfig(use_bijepa=True, bijepa_target_lead=-1)
+    assert parse_args(["--bijepa-target-lead", "2"]).bijepa_target_lead == 2
+    assert parse_args([]).bijepa_target_lead == 0
+    with pytest.raises(ValueError, match="bijepa_target_lead"):
+        parse_args(["--bijepa-target-lead", "-1"])
+
+
+def _toy_streams(
+    steps: int, num_envs: int, history_len: int, obs_dim: int
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Distinguishable synthetic streams: window buffers + the raw observations behind them.
+
+    Agent `a` marks field 0 with `t + 100 * env`, agent `b` with `t + 1000 * env`, so every
+    (step, env) pair is readable back from the values. The windows are honest rolls of the
+    raw stream (the builder's semantics): the last slot of window `t` is observation `t`.
+    """
+    obs_env_buf: list[torch.Tensor] = []
+    obs_hist_buf: list[torch.Tensor] = []
+    for marker in (100.0, 1000.0):
+        raw = torch.zeros(steps, num_envs, obs_dim)
+        raw[..., 0] = torch.arange(steps).float().view(steps, 1) + marker * torch.arange(num_envs)
+        obs_env_buf.append(raw)
+        padded = torch.cat([raw[:1].repeat(history_len - 1, 1, 1), raw], dim=0)
+        # stack gives (t, K, env, dim); the rollout buffers are (t, env, K, dim).
+        windows = torch.stack([padded[t : t + history_len] for t in range(steps)]).permute(
+            0, 2, 1, 3
+        )
+        obs_hist_buf.append(windows)
+    return obs_hist_buf, obs_env_buf
+
+
+def test_bijepa_lead_pairs_select_the_future_partner_target() -> None:
+    """lead=2: the direction-a target is agent b's observation at `t + 2`, same episode only."""
+    steps, num_envs, history_len, obs_dim = 6, 2, 2, 4
+    obs_hist_buf, obs_env_buf = _toy_streams(steps, num_envs, history_len, obs_dim)
+    dones = torch.zeros(steps, num_envs)
+    dones[4, 1] = 1.0  # env 1's episode ends after step 3 (trainer's before-step convention)
+
+    pairs = bijepa_lead_pairs(obs_hist_buf, obs_env_buf, dones, lead=2)
+    assert pairs is not None
+    hist_a, hist_b, target_a, target_b, n_candidates = pairs
+    # Candidates are t in [0, steps - lead) x num_envs; env 1 loses t = 2 (dones[4] at
+    # t + 2) and t = 3 (dones[4] at t + 1).
+    assert n_candidates == (steps - 2) * num_envs
+    assert hist_a.shape == (6, history_len, obs_dim) and target_a.shape == (6, obs_dim)
+    # Time-major order (t outer, env inner): valid pairs are (0,0),(0,1),(1,0),(1,1),(2,0),(3,0).
+    assert hist_a[:, -1, 0].tolist() == [0.0, 100.0, 1.0, 101.0, 2.0, 3.0]
+    # The direction-a target is partner b's raw observation at `t + lead`.
+    assert target_a[:, 0].tolist() == [2.0, 1002.0, 3.0, 1003.0, 4.0, 5.0]
+    # The direction-b target is partner a's raw observation at `t + lead`.
+    assert target_b[:, 0].tolist() == [2.0, 102.0, 3.0, 103.0, 4.0, 5.0]
+    # Each surviving window is the verbatim row of the rollout's window buffer, and each
+    # target the verbatim partner row `lead` steps ahead.
+    expected_pairs = [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (3, 0)]
+    for row, (t, e) in enumerate(expected_pairs):
+        assert torch.equal(hist_a[row], obs_hist_buf[0][t, e])
+        assert torch.equal(hist_b[row], obs_hist_buf[1][t, e])
+        assert torch.equal(target_a[row], obs_env_buf[1][t + 2, e])
+        assert torch.equal(target_b[row], obs_env_buf[0][t + 2, e])
+
+
+def test_bijepa_lead_pairs_lead_zero_is_the_synchronous_flattening() -> None:
+    """lead=0 regression pin: element-wise the original pairs (all rows, target = last slot)."""
+    steps, num_envs, history_len, obs_dim = 5, 3, 2, 4
+    obs_hist_buf, obs_env_buf = _toy_streams(steps, num_envs, history_len, obs_dim)
+    dones = torch.zeros(steps, num_envs)
+    dones[2, 1] = 1.0  # boundaries do NOT matter at lead 0 (the old pairs had no mask either)
+
+    pairs = bijepa_lead_pairs(obs_hist_buf, obs_env_buf, dones, lead=0)
+    assert pairs is not None
+    hist_a, hist_b, target_a, target_b, n_candidates = pairs
+    assert n_candidates == steps * num_envs
+    assert torch.equal(hist_a, obs_hist_buf[0].reshape(-1, history_len, obs_dim))
+    assert torch.equal(hist_b, obs_hist_buf[1].reshape(-1, history_len, obs_dim))
+    # The target of the old synchronous path is the window's last slot; the raw buffer's
+    # row `t` holds exactly those values.
+    assert torch.equal(target_a, obs_hist_buf[1][:, :, -1, :].reshape(-1, obs_dim))
+    assert torch.equal(target_a, obs_env_buf[1].reshape(-1, obs_dim))
+    assert torch.equal(target_b, obs_env_buf[0].reshape(-1, obs_dim))
+
+
+def test_bijepa_lead_pairs_reject_impossible_and_fully_masked_horizons() -> None:
+    """A lead that reaches beyond the rollout or crosses every episode end yields `None`."""
+    steps, num_envs, history_len, obs_dim = 4, 2, 1, 3
+    obs_hist_buf, obs_env_buf = _toy_streams(steps, num_envs, history_len, obs_dim)
+    dones = torch.zeros(steps, num_envs)
+    assert bijepa_lead_pairs(obs_hist_buf, obs_env_buf, dones, lead=4) is None
+    assert bijepa_lead_pairs(obs_hist_buf, obs_env_buf, dones, lead=7) is None
+    with pytest.raises(ValueError, match="lead must be"):
+        bijepa_lead_pairs(obs_hist_buf, obs_env_buf, dones, lead=-1)
+    # Every horizon crosses a reset: dones[1:] all set kills all pairs at lead 1.
+    killed = torch.zeros(steps, num_envs)
+    killed[1:, :] = 1.0
+    assert bijepa_lead_pairs(obs_hist_buf, obs_env_buf, killed, lead=1) is None
+
+
+def test_aux_loss_target_is_encoded_from_the_passed_future_observation() -> None:
+    """`z_partner_target` must be the partner's target encoder of the observation at `t+lead`."""
+    torch.manual_seed(0)
+    cfg = _cfg(latent_dim=8)
+    bijepa = make_bijepa(cfg)
+    assert bijepa is not None
+    hist_a, hist_b = _histories(cfg, batch=32)
+    target_a = torch.randn(32, cfg.env_obs_size)
+    target_b = torch.randn(32, cfg.env_obs_size)
+    terms = compute_aux_loss(
+        bijepa, cfg, hist_a, hist_b, target_obs_a=target_a, target_obs_b=target_b
+    )
+    with torch.no_grad():
+        expected_a = bijepa.encode_target(target_a, agent=1)
+        expected_b = bijepa.encode_target(target_b, agent=0)
+    assert torch.equal(terms["z_target_a"], expected_a)
+    assert torch.equal(terms["z_target_b"], expected_b)
+    assert terms["loss"].isfinite()
+
+
+def test_aux_loss_lead_zero_is_bitwise_the_synchronous_loss() -> None:
+    """Regression pin: passing the windows' last slots reproduces the legacy loss exactly."""
+    torch.manual_seed(0)
+    cfg = _cfg()
+    bijepa = make_bijepa(cfg)
+    assert bijepa is not None
+    hist_a, hist_b = _histories(cfg)
+    legacy = bijepa.forward_both(hist_a, hist_b)
+    old = compute_aux_loss(bijepa, cfg, hist_a, hist_b)
+    new = compute_aux_loss(
+        bijepa,
+        cfg,
+        hist_a,
+        hist_b,
+        target_obs_a=hist_b[:, -1, :],
+        target_obs_b=hist_a[:, -1, :],
+    )
+    for key in ("loss", "mse", "var", "cov", "mse_a", "mse_b", "z_target_a", "z_target_b"):
+        assert torch.equal(old[key], new[key]), key
+    assert torch.equal(old["loss"].detach() / cfg.aux_coef, legacy["loss"].detach())
+
+
+def test_checkpoint_config_carries_the_lead_and_old_checkpoints_default_to_zero(tmp_path) -> None:
+    """The lead is serialized; a checkpoint saved before the field resumes with the default 0."""
+    torch.manual_seed(0)
+    cfg = _cfg(bijepa_target_lead=3)
+    policies = make_policies(cfg.partner_mode, latent_dim=cfg.latent_dim)
+    optimizers = [
+        torch.optim.Adam(policy.parameters(), lr=cfg.learning_rate, eps=1e-5) for policy in policies
+    ]
+    path = tmp_path / "latest.pt"
+    save_checkpoint(path, policies, optimizers, cfg, 1, 64)
+    payload = load_checkpoint(path)
+    assert payload["config"]["bijepa_target_lead"] == 3
+    assert config_from_payload(payload).bijepa_target_lead == 3
+    # Simulate a genuinely older checkpoint: its config dict predates the field, and
+    # `config_from_payload` (the resume path in `train()`) must fall back to the default 0.
+    payload["config"] = {
+        key: value for key, value in payload["config"].items() if key != "bijepa_target_lead"
+    }
+    old = config_from_payload(payload)
+    assert old.bijepa_target_lead == 0
+
+
+class _CountingToyVec(_ToyVecWrenchCube):
+    """`_ToyVecWrenchCube` whose field 0 stamps the control-step time of each observation.
+
+    The stamp is a monotonic per-env counter that survives auto-resets, so on this stream a
+    window's last slot and its lead target differ by exactly the lead, which makes the
+    aux-pair masking checkable exactly. The parent's `step` never restarts its elapsed
+    counter (it truncates forever after the budget), so the subclass restarts the episode
+    budget on each truncation: the toy env then truncates deterministically every
+    `episode_steps` steps, i.e. the trainer's `dones` are a clean periodic pattern.
+    """
+
+    def __init__(self, num_envs: int, obs_dim: int, episode_steps: int = 4) -> None:
+        super().__init__(num_envs, obs_dim, episode_steps)
+        self._time_stamp = np.zeros(num_envs, dtype=np.float32)
+
+    def reset(self, seed: int | None = None) -> dict:
+        self._time_stamp[:] = 0.0
+        return super().reset(seed)
+
+    def _obs(self) -> dict:
+        obs = super()._obs()
+        for name in AGENT_KEYS:
+            obs[name][:, 0] = self._time_stamp
+        return obs
+
+    def step(self, actions: dict) -> types.SimpleNamespace:
+        # Increment BEFORE the parent builds `result.obs`, so the observation a step returns
+        # (the next rollout step's input) carries the next stamp: the stream is then exactly
+        # `stamp == rollout step` (reset obs 0, step s returns stamp s), no duplicates.
+        self._time_stamp += 1.0
+        result = super().step(actions)
+        if bool(np.any(result.truncated)):
+            # The parent keeps `_elapsed` running; a real auto-reset restarts the budget.
+            self._elapsed = 0
+        return result
+
+
+def test_train_smoke_with_lead_pairs_targets_the_future_observation(tmp_path, monkeypatch) -> None:
+    """lead=2 end to end: targets sit exactly `lead` steps after their windows, masked."""
+    torch.manual_seed(0)
+    cfg = _cfg(
+        num_envs=4,
+        rollout_steps=8,
+        history_len=1,
+        bijepa_target_lead=2,
+        eval_every=1,
+        eval_episodes=2,
+        eval_envs=2,
+        checkpoint_every=1,
+        total_updates=1,
+    )
+    captured: list[dict] = []
+    real_aux_update = wrench_ppo.aux_update
+
+    def recorder(*args: object, **kwargs: object) -> dict[str, float]:
+        captured.append({"args": args, "kwargs": kwargs})
+        return real_aux_update(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrench_ppo, "aux_update", recorder)
+    run_dir = tmp_path / "toy_bijepa_lead"
+    run_dir.mkdir()
+    torch.manual_seed(cfg.seed)
+    train_vec = _CountingToyVec(cfg.num_envs, cfg.env_obs_size)
+    eval_vec = _CountingToyVec(cfg.eval_envs, cfg.env_obs_size)
+    wrench_ppo.train(cfg, run_dir, train_vec, eval_vec)
+
+    assert len(captured) == 1
+    _bijepa, _optimizer, _call_cfg, hist_a, hist_b = captured[0]["args"]  # type: ignore[misc]
+    target_a = captured[0]["kwargs"]["target_obs_a"]
+    target_b = captured[0]["kwargs"]["target_obs_b"]
+    # The toy env truncates every 4 steps: dones[4] = 1, so with lead = 2 the valid window
+    # times are t in {0, 1, 4, 5} per env (4 x 4 envs = 16 rows), targets two steps ahead.
+    assert hist_a.shape == (16, cfg.history_len, cfg.env_obs_size)
+    assert target_a.shape == (16, cfg.env_obs_size)
+    assert bool(((target_a[:, 0] - hist_a[:, -1, 0]) == cfg.bijepa_target_lead).all())
+    assert bool(((target_b[:, 0] - hist_b[:, -1, 0]) == cfg.bijepa_target_lead).all())
+    assert sorted({float(value) for value in hist_a[:, -1, 0]}) == [0.0, 1.0, 4.0, 5.0]
+    assert sorted({float(value) for value in target_a[:, 0]}) == [2.0, 3.0, 6.0, 7.0]
+    payload = load_checkpoint(run_dir / "latest.pt")
+    assert payload["update"] == 1 and payload["bijepa"]
+
+
+def test_train_smoke_skips_the_aux_update_when_the_lead_leaves_no_pairs(tmp_path, capsys) -> None:
+    """`lead >= rollout_steps` masks every pair: warn ONCE, log `aux/pairs=0`, keep training."""
+    torch.manual_seed(0)
+    cfg = _cfg(
+        num_envs=4,
+        rollout_steps=4,
+        history_len=1,
+        bijepa_target_lead=8,
+        eval_every=1,
+        eval_episodes=2,
+        eval_envs=2,
+        checkpoint_every=1,
+        total_updates=3,
+    )
+    run_dir = tmp_path / "toy_bijepa_lead_dead"
+    run_dir.mkdir()
+    torch.manual_seed(cfg.seed)
+    train_vec = _ToyVecWrenchCube(cfg.num_envs, cfg.env_obs_size)
+    eval_vec = _ToyVecWrenchCube(cfg.eval_envs, cfg.env_obs_size)
+    wrench_ppo.train(cfg, run_dir, train_vec, eval_vec)
+    # The warning prints on the FIRST dead update only; later ones just log aux/pairs=0.
+    assert capsys.readouterr().out.count("no same-episode transition within the target lead") == 1
+    payload = load_checkpoint(run_dir / "latest.pt")
+    assert payload["update"] == cfg.total_updates == 3 and payload["bijepa"]
