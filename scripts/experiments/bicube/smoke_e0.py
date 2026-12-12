@@ -83,10 +83,10 @@ def main() -> int:
     if args.gripper_kp is not None:
         kwargs["gripper_kp"] = args.gripper_kp
     xml_path = None
-    if args.pad_friction is not None:
-        # Friction is baked into the committed MJCF at build time: rebuild it
-        # here (URDF -> MjSpec -> scene assembly), same pipeline as
-        # scripts/experiments/bicube/build_scene2.py.
+    if args.pad_friction is not None or args.gripper_kp is not None:
+        # Friction and servo gains are baked into the committed MJCF at build
+        # time: rebuild it here (URDF -> MjSpec -> scene assembly), same
+        # pipeline as scripts/experiments/bicube/build_scene2.py.
         import mujoco as _mj_import
 
         repo_root = pathlib.Path(__file__).resolve().parents[3]
