@@ -14,6 +14,7 @@ Run from the repo root in a one-off CPU env (macOS, no project mujoco):
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 
@@ -39,6 +40,12 @@ def main() -> int:
         default=None,
         help="override the finger-clearance gap of the closing law (deeper = stronger squeeze)",
     )
+    parser.add_argument(
+        "--tilt-deg",
+        type=float,
+        default=None,
+        help="override the grasp tilt (90 = fingers straight down)",
+    )
     args = parser.parse_args()
 
     kwargs = {}
@@ -48,6 +55,8 @@ def main() -> int:
         kwargs["grasp_z_offset"] = args.grasp_z_offset_mm / 1000.0
     if args.close_clearance_mm is not None:
         kwargs["close_q_clearance"] = args.close_clearance_mm / 1000.0
+    if args.tilt_deg is not None:
+        kwargs["grasp_tilt_rad"] = math.radians(args.tilt_deg)
     cfg = Scene2Config(**kwargs)
     env = TwoArmCubeEnv(cfg=cfg)
     plan_dur = None
