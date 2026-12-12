@@ -17,7 +17,6 @@ import argparse
 import math
 import pathlib
 import sys
-import tempfile
 import time
 
 from callosum.experiments.bicube import oracle
@@ -92,16 +91,19 @@ def main() -> int:
         )
         spec = _mj_import.MjSpec.from_file(str(urdf))
 
-        from callosum.experiments.bicube.scene_xml import build_scene_xml
+        from callosum.experiments.bicube.scene_xml import build_scene_xml, default_scene_path
 
         cfg_kwargs_f = dict(kwargs)
         cfg_kwargs_f.pop("finger_friction", None)
         xml_text = build_scene_xml(Scene2Config(**cfg_kwargs_f), spec.to_xml())
-        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="scene2"))
-        xml_path = tmp_dir / "scene2.xml"
+        # Write next to the committed asset: the MJCF references meshes via
+        # relative paths, which only resolve from that directory.
+        xml_path = default_scene_path().with_name("scene2_padfriction.xml")
         xml_path.write_text(xml_text)
     cfg = Scene2Config(**kwargs)
     env = TwoArmCubeEnv(cfg=cfg, xml_path=xml_path)
+    if xml_path is not None and xml_path.name != "scene2.xml":
+        xml_path.unlink()  # model is compiled; drop the temp file
     plan_dur = None
 
     header = (
