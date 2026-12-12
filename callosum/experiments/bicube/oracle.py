@@ -64,7 +64,9 @@ def _arm_target_for_cube(
     c = np.asarray(cube.center, dtype=float)
     r_y = logic.quat_rotate(logic.quat_about_axis("z", cube.yaw_rad), np.array([0.0, 1.0, 0.0]))
     sign = -1.0 if side == "left" else 1.0
-    pos = c + r_y * (sign * offset_y) + np.array([0.0, 0.0, z_lift])
+    # grasp_z_offset shifts the grasp band on the cube faces (negative = lower
+    # band: keeps the finger bodies clear of the top face for a deeper close).
+    pos = c + r_y * (sign * offset_y) + np.array([0.0, 0.0, z_lift + cfg.grasp_z_offset])
     quat = grasp_quat_world(side, cube.yaw_rad, cfg.grasp_tilt_rad)
     return ArmTarget(tuple(float(v) for v in pos), tuple(float(v) for v in quat), gripper_q)
 

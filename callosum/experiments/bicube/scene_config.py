@@ -72,8 +72,15 @@ class Scene2Config:
     gripper_open_q: float = (
         0.037  # fully open (URDF limit): clears the yawed cube's corners on descent
     )
-    # closing law: see `gripper_close_q` (finger-clearance limit pitch - 2.14 mm;
-    # the squeeze force is bounded by `gripper_forcerange`).
+    # closing law: see `gripper_close_q` (finger-clearance limit; the squeeze
+    # force is bounded by `gripper_forcerange`).
+    # grasp band on the cube faces: EE target z = cube centre z + offset
+    # (negative = lower band: keeps the finger bodies clear of the top face so
+    # a deeper close is possible without clipping).
+    grasp_z_offset: float = 0.0
+    # finger-clearance gap of the closing law: close_q = pitch - clearance
+    # (2.14 mm keeps the finger bodies clear at tau = 90; a sweep tunes it).
+    close_q_clearance: float = 0.00214
 
     # -- contact/collision parameters -----------------------------------------
     finger_friction: float = 1.5  # slide friction of pads/fingers vs the cube
@@ -135,10 +142,10 @@ class Scene2Config:
         """Closing target for `right_clamp` at the finger-clearance limit.
 
         The finger bodies ride behind the pads; with the fingers straight down
-        (tau = 90 deg) their inner edges reach x_local = q + 0.00214, so they
-        clip the cube's top face unless q >= pitch - 0.00214. Closing to that
-        limit presses each pad ~1.7 mm into the face (force bounded by
-        `gripper_forcerange`), enough friction with mu 1.5 and it keeps the
-        finger bodies clear of the cube.
+        (tau = 90 deg) their inner edges reach x_local = q + clearance, so they
+        clip the cube's side faces unless q >= pitch - clearance. Closing to
+        that limit presses each pad `clearance` into the face (force bounded by
+        `gripper_forcerange`); `grasp_z_offset` can lower the band to buy a
+        deeper close.
         """
-        return BiCubeConfig().pitch - 0.00214
+        return BiCubeConfig().pitch - self.close_q_clearance

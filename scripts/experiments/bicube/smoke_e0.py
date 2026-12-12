@@ -27,11 +27,27 @@ def main() -> int:
     parser.add_argument("--episodes", type=int, default=3)
     parser.add_argument("--seed0", type=int, default=1)
     parser.add_argument("--arm-dist", type=float, default=None, help="override arm base |y|")
+    parser.add_argument(
+        "--grasp-z-offset-mm",
+        type=float,
+        default=None,
+        help="override the grasp band offset on the cube faces (negative = lower)",
+    )
+    parser.add_argument(
+        "--close-clearance-mm",
+        type=float,
+        default=None,
+        help="override the finger-clearance gap of the closing law (deeper = stronger squeeze)",
+    )
     args = parser.parse_args()
 
     kwargs = {}
     if args.arm_dist is not None:
         kwargs["arm_dist"] = args.arm_dist
+    if args.grasp_z_offset_mm is not None:
+        kwargs["grasp_z_offset"] = args.grasp_z_offset_mm / 1000.0
+    if args.close_clearance_mm is not None:
+        kwargs["close_q_clearance"] = args.close_clearance_mm / 1000.0
     cfg = Scene2Config(**kwargs)
     env = TwoArmCubeEnv(cfg=cfg)
     plan_dur = None
