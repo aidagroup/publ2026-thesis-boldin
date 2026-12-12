@@ -179,3 +179,23 @@ def test_sites_of_both_arms_are_on_the_wrist(root) -> None:
         # the pad-frame midpoint in link5 coordinates (hand built geometry)
         assert pos[0] == pytest.approx(0.000438, abs=1e-6)
         assert pos[1] == pytest.approx(-0.119373, abs=1e-6)
+
+
+def test_all_clamp_geoms_are_finger_class(root) -> None:
+    """Every clamp-link collision geom is finger-classed with pad friction.
+
+    Regression: a stale committed asset shipped extra mesh geoms of the clamp
+    links classified as arm structure with default friction — they, not the
+    tuned pad boxes, were the geoms that actually touched the cube.
+    """
+    count = 0
+    for g in root.iter("geom"):
+        name = g.get("name") or ""
+        if "clamp" not in name:
+            continue
+        side, _ = name.split("_", 1)
+        contype = CONT_LEFT_FINGER if side == "left" else CONT_RIGHT_FINGER
+        assert int(g.get("contype")) == contype, name
+        assert float(g.get("friction").split()[0]) == pytest.approx(CFG.finger_friction), name
+        count += 1
+    assert count >= 8  # pad + finger boxes per jaw, both arms

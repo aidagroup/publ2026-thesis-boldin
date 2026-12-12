@@ -173,7 +173,10 @@ def _transform_arm(
             is_finger = name in _FINGER_GEOMS
         elif mesh:
             geom.set("name", prefix + mesh)  # unnamed collision mesh -> mesh name
-            is_finger = False
+            # The unnamed collision meshes of the clamp links are the finger
+            # hulls — they, not the small pad boxes, are what actually touches
+            # the cube, so they must carry the finger contact class/friction.
+            is_finger = "clamp" in mesh
         else:
             raise ValueError(f"unidentified geom in arm fragment: {ET.tostring(geom)!r}")
         geom.set("contype", str(finger_contype if is_finger else struct_contype))
