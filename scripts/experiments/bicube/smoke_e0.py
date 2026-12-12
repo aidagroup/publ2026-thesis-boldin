@@ -93,9 +93,7 @@ def main() -> int:
 
         from callosum.experiments.bicube.scene_xml import build_scene_xml, default_scene_path
 
-        cfg_kwargs_f = dict(kwargs)
-        cfg_kwargs_f.pop("finger_friction", None)
-        xml_text = build_scene_xml(Scene2Config(**cfg_kwargs_f), spec.to_xml())
+        xml_text = build_scene_xml(Scene2Config(**kwargs), spec.to_xml())
         # Write next to the committed asset: the MJCF references meshes via
         # relative paths, which only resolve from that directory.
         xml_path = default_scene_path().with_name("scene2_padfriction.xml")
