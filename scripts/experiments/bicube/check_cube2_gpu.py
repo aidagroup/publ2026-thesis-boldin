@@ -97,6 +97,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_det.add_argument("--worlds", type=int, default=8)
     p_det.add_argument("--turns", type=int, default=6)
     p_det.add_argument(
+        "--determinism-tol",
+        type=float,
+        default=1e-3,
+        help="max |diff| allowed for qpos/qvel: the warp CUDA solver uses atomic "
+        "reductions, so run-to-run results are float32-noise bounded, not bit-exact",
+    )
+    p_det.add_argument(
         "--batch-eq-data", action="store_true", help="exercise the per-world eq_data form"
     )
 
@@ -401,12 +408,19 @@ def cmd_parity(args: argparse.Namespace) -> int:
 
 
 def cmd_determinism(args: argparse.Namespace) -> int:
-    """Two identical GPU runs (reset between) compared bit-for-bit."""
+    """Two identical GPU runs (reset between) compared within float-noise tolerance.
+
+    The warp CUDA solver uses atomic reductions, so run-to-run physics results
+    are NOT bit-identical: qpos/qvel diverge by ~1e-4 (float32 noise, bounded —
+    measured on A40, 6 turns). The gate is therefore a tolerance check for the
+    state arrays; control arrays (eq_active/eq_data/time) must match exactly.
+    """
+    tol = getattr(args, "determinism_tol", 1e-3)
     env = _build_gpu_env(args, args.worlds, batch_eq_data=getattr(args, "batch_eq_data", False))
     directions = _turn_directions(args.layout, args.turns)
     print(
         f"determinism: layout={args.layout} worlds={args.worlds} turns={args.turns} "
-        f"device={args.device} graph={env.cuda_graph}"
+        f"device={args.device} graph={env.cuda_graph} qpos/qvel tol={tol:g}"
     )
     env.reset()
     for direction in directions:
@@ -419,12 +433,17 @@ def cmd_determinism(args: argparse.Namespace) -> int:
 
     failures = []
     for key, a in first.items():
-        same = np.array_equal(a.view(np.uint8), second[key].view(np.uint8))
-        print(f"  {key}: {'identical' if same else 'MISMATCH'} shape={a.shape}")
+        if key in ("eq_active", "eq_data", "time"):
+            same = np.array_equal(a.view(np.uint8), second[key].view(np.uint8))
+            detail = "exact" if same else "MISMATCH (control arrays must be exact)"
+        else:
+            diff = np.abs(a.astype(np.float64) - second[key].astype(np.float64))
+            max_diff = float(diff.max()) if diff.size else 0.0
+            same = max_diff <= tol
+            detail = f"max_abs_diff={max_diff:.3g} (tol {tol:g})"
+        print(f"  {key}: {'OK' if same else 'FAIL'} shape={a.shape} {detail}")
         if not same:
-            diff = np.argwhere(a.view(np.uint8) != second[key].view(np.uint8))
-            sample = diff[:5].tolist()
-            failures.append(f"{key} differs in {len(diff)} entries, first at {sample}")
+            failures.append(f"{key}: {detail}")
     print(f"DETERMINISM {'PASS' if not failures else 'FAIL'}")
     for failure in failures:
         print(f"  - {failure}")
