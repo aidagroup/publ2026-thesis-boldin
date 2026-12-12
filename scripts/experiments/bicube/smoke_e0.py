@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import math
+import pathlib
 import sys
+import tempfile
 import time
 
 from callosum.experiments.bicube import oracle
@@ -52,6 +54,12 @@ def main() -> int:
         default=None,
         help="override the lift height of phase B",
     )
+    parser.add_argument(
+        "--pad-friction",
+        type=float,
+        default=None,
+        help="override finger pad slide friction (rebuilds the scene XML to a temp file)",
+    )
     args = parser.parse_args()
 
     kwargs = {}
@@ -65,8 +73,23 @@ def main() -> int:
         kwargs["grasp_tilt_rad"] = math.radians(args.tilt_deg)
     if args.lift_mm is not None:
         kwargs["lift_height"] = args.lift_mm / 1000.0
+    if args.pad_friction is not None:
+        kwargs["finger_friction"] = args.pad_friction
+    xml_path = None
+    if args.pad_friction is not None:
+        # Friction is baked into the committed MJCF at build time: rebuild it.
+        from callosum.experiments.bicube.build_scene2 import URDF_PATH, urdf_to_mjcf
+
+        from callosum.experiments.bicube.scene_xml import build_scene_xml
+
+        cfg_kwargs_f = dict(kwargs)
+        cfg_kwargs_f.pop("finger_friction", None)
+        xml_text = build_scene_xml(Scene2Config(**cfg_kwargs_f), urdf_to_mjcf(URDF_PATH))
+        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="scene2"))
+        xml_path = tmp_dir / "scene2.xml"
+        xml_path.write_text(xml_text)
     cfg = Scene2Config(**kwargs)
-    env = TwoArmCubeEnv(cfg=cfg)
+    env = TwoArmCubeEnv(cfg=cfg, xml_path=xml_path)
     plan_dur = None
 
     header = (
