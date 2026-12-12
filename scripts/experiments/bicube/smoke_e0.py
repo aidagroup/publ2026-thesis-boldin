@@ -59,6 +59,12 @@ def main() -> int:
         default=None,
         help="override finger pad slide friction (rebuilds the scene XML to a temp file)",
     )
+    parser.add_argument(
+        "--gripper-kp",
+        type=float,
+        default=None,
+        help="override the gripper servo stiffness",
+    )
     args = parser.parse_args()
 
     kwargs = {}
@@ -74,6 +80,8 @@ def main() -> int:
         kwargs["lift_height"] = args.lift_mm / 1000.0
     if args.pad_friction is not None:
         kwargs["finger_friction"] = args.pad_friction
+    if args.gripper_kp is not None:
+        kwargs["gripper_kp"] = args.gripper_kp
     xml_path = None
     if args.pad_friction is not None:
         # Friction is baked into the committed MJCF at build time: rebuild it
