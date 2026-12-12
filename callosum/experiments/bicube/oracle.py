@@ -112,16 +112,26 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
 
     grasp_left, pre_left = _grasp_and_pregrasp(cube, holder, 0.0, cfg, cfg.gripper_open_q)
     squeeze_left = ArmTarget(grasp_left.pos, grasp_left.quat, cfg.gripper_close_q)
-    lift_left = ArmTarget(
-        (
-            grasp_left.pos[0],
-            grasp_left.pos[1],
-            grasp_left.pos[2] + cfg.lift_height,
-        ),
-        grasp_left.quat,
-        cfg.gripper_close_q,
-    )
+    # Lift in short vertical segments with xy pinned to the grasp point: a
+    # single 3 cm joint-space arc pulls the TCP back toward the arm mid-lift,
+    # the pad press opens and the cube slips out of the fingers.
+    lift_step = cfg.lift_height / 3.0
+    lift_lefts = [
+        ArmTarget(
+            (
+                grasp_left.pos[0],
+                grasp_left.pos[1],
+                grasp_left.pos[2] + lift_step * (i + 1),
+            ),
+            grasp_left.quat,
+            cfg.gripper_close_q,
+        )
+        for i in range(3)
+    ]
+    lift_left = lift_lefts[-1]
     lift_left_hold = ArmTarget(lift_left.pos, lift_left.quat, cfg.gripper_close_q)
+    # three control-quanta segments covering cfg.lift_height
+    lift_seg_dur = round((cfg.dur_lift / 3.0) / cfg.control_dt) * cfg.control_dt
     grasp_right, pre_right = _grasp_and_pregrasp(
         cube, receiver, cfg.lift_height, cfg, cfg.gripper_open_q
     )
@@ -155,8 +165,10 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
         phase(
             "A3_holder_squeeze", squeeze_left, homes[receiver], cfg.dur_squeeze, CHECK_HOLDER_GRIP
         ),
-        # B: lift the cube 5 cm
-        phase("B_lift", lift_left, homes[receiver], cfg.dur_lift, CHECK_LIFTED),
+        # B: lift the cube 5 cm in three vertical segments (xy pinned)
+        phase("B1_lift", lift_lefts[0], homes[receiver], lift_seg_dur),
+        phase("B2_lift", lift_lefts[1], homes[receiver], lift_seg_dur),
+        phase("B3_lift", lift_lefts[2], homes[receiver], lift_seg_dur, CHECK_LIFTED),
         # C: receiver hover -> descent -> approach -> squeeze (cube held lifted)
         phase("C0_receiver_hover", lift_left_hold, hover_right, cfg.dur_hover),
         phase("C1_receiver_pregrasp", lift_left_hold, pre_right, cfg.dur_receiver_pregrasp),

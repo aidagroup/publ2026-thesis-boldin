@@ -28,7 +28,9 @@ def test_phase_order_and_names(plan) -> None:
         "A1_holder_pregrasp",
         "A2_holder_approach",
         "A3_holder_squeeze",
-        "B_lift",
+        "B1_lift",
+        "B2_lift",
+        "B3_lift",
         "C0_receiver_hover",
         "C1_receiver_pregrasp",
         "C2_receiver_approach",
@@ -45,6 +47,8 @@ def test_phase_checks(plan) -> None:
         None,  # A1 pregrasp
         None,  # A2 approach
         oracle.CHECK_HOLDER_GRIP,
+        None,  # B1 lift
+        None,  # B2 lift
         oracle.CHECK_LIFTED,
         None,  # C0 hover
         None,  # C1 pregrasp
@@ -67,10 +71,17 @@ def test_phase_durations_are_control_quanta(plan) -> None:
 def test_holder_grasps_before_receiver(plan) -> None:
     by_name = {p.name: p for p in plan}
     # the holder closes in A3 and stays closed through the lift and C/D
-    for name in ("B_lift", "C1_receiver_pregrasp", "C2_receiver_approach", "C3_receiver_squeeze"):
+    for name in (
+        "B1_lift",
+        "B2_lift",
+        "B3_lift",
+        "C1_receiver_pregrasp",
+        "C2_receiver_approach",
+        "C3_receiver_squeeze",
+    ):
         assert by_name[name].side_cmds["left"].gripper_q == CFG.gripper_close_q
     # the receiver opens until its squeeze phase
-    for name in ("A1_holder_pregrasp", "A2_holder_approach", "A3_holder_squeeze", "B_lift"):
+    for name in ("A1_holder_pregrasp", "A2_holder_approach", "A3_holder_squeeze", "B1_lift"):
         assert by_name[name].side_cmds["right"].gripper_q == CFG.gripper_open_q
     assert by_name["C3_receiver_squeeze"].side_cmds["right"].gripper_q == CFG.gripper_close_q
     # the holder reopens exactly at D and the receiver stays closed afterwards
@@ -82,7 +93,7 @@ def test_grasp_site_follows_the_jittered_cube(plan) -> None:
     """The lift target = the grasp target raised by lift_height, same xy."""
     by_name = {p.name: p for p in plan}
     grasp = by_name["A2_holder_approach"].side_cmds["left"]
-    lift = by_name["B_lift"].side_cmds["left"]
+    lift = by_name["B3_lift"].side_cmds["left"]
     assert lift.pos[0] == pytest.approx(grasp.pos[0])
     assert lift.pos[1] == pytest.approx(grasp.pos[1])
     assert lift.pos[2] == pytest.approx(grasp.pos[2] + CFG.lift_height)
@@ -96,7 +107,7 @@ def test_grasp_site_follows_the_jittered_cube(plan) -> None:
 
 def test_receiver_grasps_at_the_lifted_pose(plan) -> None:
     by_name = {p.name: p for p in plan}
-    lift = by_name["B_lift"].side_cmds["left"]
+    lift = by_name["B3_lift"].side_cmds["left"]
     r_grasp = by_name["C2_receiver_approach"].side_cmds["right"]
     assert r_grasp.pos[2] == pytest.approx(lift.pos[2])
     yaw = CUBE.yaw_rad
