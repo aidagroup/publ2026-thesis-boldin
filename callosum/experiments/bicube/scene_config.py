@@ -121,10 +121,12 @@ class Scene2Config:
     # -- E0 phase durations (s); each >= 0.2 s so targets stay at ~5 Hz --------
     dur_pregrasp: float = 1.4
     dur_approach: float = 0.6
-    # hover phase: swing at safe altitude, then descend vertically to the
-    # pre-grasp (a direct low swing knocks the cube away)
+    # hover phase: swing first to a point backed off along the approach axis
+    # (at grasp altitude), then pass forward beside the faces with open jaws
+    # (a direct low swing home->pregrasp knocks the cube away; an "above the
+    # cube" hover is out of this arm's workspace)
     dur_hover: float = 1.2
-    hover_height: float = 0.08
+    hover_backoff: float = 0.05
     dur_squeeze: float = 0.8
     dur_lift: float = 2.0
     dur_receiver_pregrasp: float = 2.0

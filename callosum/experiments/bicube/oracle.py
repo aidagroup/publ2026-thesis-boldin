@@ -129,26 +129,20 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
     home_left = homes[holder]
     home_right_hold = ArmTarget(homes[receiver].pos, homes[receiver].quat, cfg.gripper_close_q)
 
-    # Hover phases: the swing home->pregrasp at grasp altitude sweeps the open
-    # gripper through the cube's neighbourhood and knocks the cube away, so the
-    # approach is restructured as high hover -> vertical descent -> 2 cm
-    # forward approach.
-    hover_left = ArmTarget(
-        (
-            pre_left.pos[0],
-            pre_left.pos[1],
-            pre_left.pos[2] + cfg.hover_height,
-        ),
-        pre_left.quat,
-        cfg.gripper_open_q,
+    # Hover phases: swing home->pregrasp at grasp altitude sweeps the open
+    # gripper through the cube's neighbourhood and knocks the cube away, and a
+    # hover ABOVE the cube is outside this arm's workspace — so the approach
+    # is restructured as hover (backed off along the approach axis) ->
+    # horizontal pass forward beside the faces -> 2 cm forward approach.
+    hover_left = _arm_target_for_cube(
+        cube, holder, cfg.grasp_offset_y + cfg.hover_backoff, 0.0, cfg, cfg.gripper_open_q
     )
-    hover_right = ArmTarget(
-        (
-            pre_right.pos[0],
-            pre_right.pos[1],
-            pre_right.pos[2] + cfg.hover_height,
-        ),
-        pre_right.quat,
+    hover_right = _arm_target_for_cube(
+        cube,
+        receiver,
+        cfg.grasp_offset_y + cfg.hover_backoff,
+        cfg.lift_height,
+        cfg,
         cfg.gripper_open_q,
     )
 

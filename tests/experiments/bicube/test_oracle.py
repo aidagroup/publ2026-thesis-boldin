@@ -41,15 +41,17 @@ def test_phase_order_and_names(plan) -> None:
 def test_phase_checks(plan) -> None:
     checks = [p.check for p in plan]
     assert checks == [
-        None,
-        None,
+        None,  # A0 hover
+        None,  # A1 pregrasp
+        None,  # A2 approach
         oracle.CHECK_HOLDER_GRIP,
         oracle.CHECK_LIFTED,
-        None,
-        None,
+        None,  # C0 hover
+        None,  # C1 pregrasp
+        None,  # C2 approach
         oracle.CHECK_RECEIVER_GRIP,
         oracle.CHECK_RELEASED,
-        None,
+        None,  # E settle
     ]
 
 
