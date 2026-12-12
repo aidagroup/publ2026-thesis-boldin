@@ -2,10 +2,12 @@
 
 `TwoArmCubeEnv` compiles the committed `assets/scene2.xml`, resets both arms
 to their home poses and the (jittered) cube onto the table, then executes an
-oracle plan: EE targets are interpolated between phase boundaries and turned
-into joint targets by the damped-least-squares IK of `ik.py` at every control
-tick (phase targets refresh at ~5 Hz, control runs at 100 Hz). Phase-end
-checks and the final success gates implement the E0 contract (`oracle.py`).
+oracle plan: each phase's boundary EE targets are solved with the
+damped-least-squares IK of `ik.py` once per phase, and execution interpolates
+in JOINT space between the boundary solutions (Cartesian per-tick IK fails on
+straight-line paths that cross unreachable (position x orientation) sets;
+joint-space interpolation cannot leave the reachable set). Phase-end checks
+and the final success gates implement the E0 contract (`oracle.py`).
 
 mujoco is imported lazily inside `__init__` so that the module (and the pure
 oracle/logic tests) stay importable in CI, which installs only the dev extra.
@@ -287,16 +289,6 @@ class TwoArmCubeEnv:
 
     # -- execution ---------------------------------------------------------------
 
-    @staticmethod
-    def _interp_quat(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
-        """Normalized linear interpolation (nlerp) with antipodal-sign handling."""
-        q0 = np.asarray(q0, dtype=float)
-        q1 = np.asarray(q1, dtype=float)
-        if float(np.dot(q0, q1)) < 0.0:
-            q1 = -q1
-        q = (1.0 - t) * q0 + t * q1
-        return q / np.linalg.norm(q)
-
     def run_episode(self, plan: list[oracle.Phase], seed: int | None = None) -> EpisodeResult:
         """Execute an oracle plan; returns the episode outcome and metrics."""
         cfg = self.cfg
@@ -304,16 +296,13 @@ class TwoArmCubeEnv:
         steps_per_tick = max(1, round(cfg.control_dt / self.model.opt.timestep))
         steps = 0
 
-        # per-phase interpolation anchors start at the measured home poses
-        prev: dict[str, oracle.ArmTarget] = {}
+        # Joint-space execution: phase boundary targets are solved with IK once
+        # per phase; the path between them interpolates the joint angles.
+        # Cartesian per-tick IK fails on straight-line paths that cross
+        # unreachable (position x orientation) sets mid-phase; joint-space
+        # interpolation cannot leave the reachable set.
         cur_q: dict[str, np.ndarray] = {}
         for side in ("left", "right"):
-            p_fk, r_fk = self.iks[side].site_pose(self.data.qpos)
-            q_fk = np.zeros(4)
-            self._mj.mju_mat2Quat(q_fk, r_fk.reshape(9))
-            prev[side] = oracle.ArmTarget(
-                tuple(float(v) for v in p_fk), tuple(float(v) for v in q_fk), cfg.gripper_open_q
-            )
             cur_q[side] = np.array(self._home_q[side], dtype=float)
 
         result = EpisodeResult(
@@ -331,25 +320,29 @@ class TwoArmCubeEnv:
         nominal_z = float(self._cube_center_nominal[2])
 
         for ph in plan:
+            tgt_q: dict[str, np.ndarray] = {}
+            for side in ("left", "right"):
+                tgt = ph.side_cmds[side]
+                warm = np.array(self.data.qpos, dtype=float)
+                warm[self.iks[side].qpos_adr] = cur_q[side]
+                ok, q_sol, _, _ = self.iks[side].solve_with_seeds(
+                    np.asarray(tgt.pos),
+                    np.asarray(tgt.quat),
+                    warm,
+                    self._seed_fallbacks(side, warm),
+                )
+                if not ok:
+                    return self._finish(result, False, f"ik_{side}", ph.name, steps)
+                tgt_q[side] = q_sol
+            q0 = {side: cur_q[side].copy() for side in ("left", "right")}
             n_ticks = max(1, round(ph.duration_s / cfg.control_dt))
             for k in range(n_ticks):
                 t = (k + 1) / n_ticks
                 for side in ("left", "right"):
                     tgt = ph.side_cmds[side]
-                    p0 = np.asarray(prev[side].pos, dtype=float)
-                    p1 = np.asarray(tgt.pos, dtype=float)
-                    q_des = self._interp_quat(prev[side].quat, tgt.quat, t)
-                    p_des = p0 + t * (p1 - p0)
-                    warm = np.array(self.data.qpos, dtype=float)
-                    warm[self.iks[side].qpos_adr] = cur_q[side]
-                    ok, q_sol, _, _ = self.iks[side].solve_with_seeds(
-                        p_des, q_des, warm, self._seed_fallbacks(side, warm)
-                    )
-                    if not ok:
-                        return self._finish(result, False, f"ik_{side}", ph.name, steps)
-                    cur_q[side] = q_sol
+                    cur_q[side] = q0[side] + t * (tgt_q[side] - q0[side])
                     for j, name in enumerate(ik.ARM_JOINT_NAMES):
-                        self.data.ctrl[self._arm_act[(side, j)]] = float(q_sol[j])
+                        self.data.ctrl[self._arm_act[(side, j)]] = float(cur_q[side][j])
                     self.data.ctrl[self._gripper_act[side]] = float(tgt.gripper_q)
                 for _ in range(steps_per_tick):
                     self._mj.mj_step(self.model, self.data)
@@ -361,7 +354,6 @@ class TwoArmCubeEnv:
             fail = self._phase_check(ph, nominal_z)
             if fail is not None:
                 return self._finish(result, False, fail, ph.name, steps)
-            prev = {s: ph.side_cmds[s] for s in ("left", "right")}
 
         # final gates (phase E)
         v, w = self.cubelet_speeds()
