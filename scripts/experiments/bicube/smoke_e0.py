@@ -65,6 +65,12 @@ def main() -> int:
         default=None,
         help="override the gripper servo stiffness",
     )
+    parser.add_argument(
+        "--yaw-jitter-deg",
+        type=float,
+        default=None,
+        help="override the cube reset yaw jitter",
+    )
     args = parser.parse_args()
 
     kwargs = {}
@@ -82,6 +88,8 @@ def main() -> int:
         kwargs["finger_friction"] = args.pad_friction
     if args.gripper_kp is not None:
         kwargs["gripper_kp"] = args.gripper_kp
+    if args.yaw_jitter_deg is not None:
+        kwargs["cube_jitter_yaw_deg"] = args.yaw_jitter_deg
     xml_path = None
     if args.pad_friction is not None or args.gripper_kp is not None:
         # Friction and servo gains are baked into the committed MJCF at build
