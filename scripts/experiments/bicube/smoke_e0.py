@@ -46,6 +46,12 @@ def main() -> int:
         default=None,
         help="override the grasp tilt (90 = fingers straight down)",
     )
+    parser.add_argument(
+        "--lift-mm",
+        type=float,
+        default=None,
+        help="override the lift height of phase B",
+    )
     args = parser.parse_args()
 
     kwargs = {}
@@ -57,6 +63,8 @@ def main() -> int:
         kwargs["close_q_clearance"] = args.close_clearance_mm / 1000.0
     if args.tilt_deg is not None:
         kwargs["grasp_tilt_rad"] = math.radians(args.tilt_deg)
+    if args.lift_mm is not None:
+        kwargs["lift_height"] = args.lift_mm / 1000.0
     cfg = Scene2Config(**kwargs)
     env = TwoArmCubeEnv(cfg=cfg)
     plan_dur = None
