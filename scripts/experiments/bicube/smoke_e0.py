@@ -77,14 +77,26 @@ def main() -> int:
         kwargs["finger_friction"] = args.pad_friction
     xml_path = None
     if args.pad_friction is not None:
-        # Friction is baked into the committed MJCF at build time: rebuild it.
-        from callosum.experiments.bicube.build_scene2 import URDF_PATH, urdf_to_mjcf
+        # Friction is baked into the committed MJCF at build time: rebuild it
+        # here (URDF -> MjSpec -> scene assembly), same pipeline as
+        # scripts/experiments/bicube/build_scene2.py.
+        import mujoco as _mj_import
+
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        urdf = (
+            repo_root
+            / "callosum"
+            / "assets"
+            / "so101_parallel_gripper"
+            / "so101_parallel_gripper.urdf"
+        )
+        spec = _mj_import.MjSpec.from_file(str(urdf))
 
         from callosum.experiments.bicube.scene_xml import build_scene_xml
 
         cfg_kwargs_f = dict(kwargs)
         cfg_kwargs_f.pop("finger_friction", None)
-        xml_text = build_scene_xml(Scene2Config(**cfg_kwargs_f), urdf_to_mjcf(URDF_PATH))
+        xml_text = build_scene_xml(Scene2Config(**cfg_kwargs_f), spec.to_xml())
         tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="scene2"))
         xml_path = tmp_dir / "scene2.xml"
         xml_path.write_text(xml_text)
