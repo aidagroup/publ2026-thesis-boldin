@@ -57,6 +57,9 @@ def main() -> int:
     import mujoco
 
     env = TwoArmCubeEnv(cfg=WORKING_CFG)
+    # the default offscreen framebuffer is 640x480: widen it to the render size
+    env.model.vis.global_.offwidth = max(640, args.width)
+    env.model.vis.global_.offheight = max(480, args.height)
     renderer = mujoco.Renderer(env.model, height=args.height, width=args.width)
 
     def camera(azimuth: float, elevation: float, distance: float) -> mujoco.MjvCamera:
