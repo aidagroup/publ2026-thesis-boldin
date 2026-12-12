@@ -24,10 +24,12 @@ def plan() -> list[oracle.Phase]:
 def test_phase_order_and_names(plan) -> None:
     names = [p.name for p in plan]
     assert names == [
+        "A0_holder_hover",
         "A1_holder_pregrasp",
         "A2_holder_approach",
         "A3_holder_squeeze",
         "B_lift",
+        "C0_receiver_hover",
         "C1_receiver_pregrasp",
         "C2_receiver_approach",
         "C3_receiver_squeeze",

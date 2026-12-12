@@ -129,8 +129,33 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
     home_left = homes[holder]
     home_right_hold = ArmTarget(homes[receiver].pos, homes[receiver].quat, cfg.gripper_close_q)
 
-    # A: holder pre-grasp -> 2 cm approach -> squeeze (with a 0.5 s hold inside)
+    # Hover phases: the swing home->pregrasp at grasp altitude sweeps the open
+    # gripper through the cube's neighbourhood and knocks the cube away, so the
+    # approach is restructured as high hover -> vertical descent -> 2 cm
+    # forward approach.
+    hover_left = ArmTarget(
+        (
+            pre_left.pos[0],
+            pre_left.pos[1],
+            pre_left.pos[2] + cfg.hover_height,
+        ),
+        pre_left.quat,
+        cfg.gripper_open_q,
+    )
+    hover_right = ArmTarget(
+        (
+            pre_right.pos[0],
+            pre_right.pos[1],
+            pre_right.pos[2] + cfg.hover_height,
+        ),
+        pre_right.quat,
+        cfg.gripper_open_q,
+    )
+
+    # A: holder hover -> vertical descent to pre-grasp -> 2 cm approach ->
+    # squeeze (with a 0.5 s hold inside)
     phases = [
+        phase("A0_holder_hover", hover_left, homes[receiver], cfg.dur_hover),
         phase("A1_holder_pregrasp", pre_left, homes[receiver], cfg.dur_pregrasp),
         phase("A2_holder_approach", grasp_left, homes[receiver], cfg.dur_approach),
         phase(
@@ -138,7 +163,8 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
         ),
         # B: lift the cube 5 cm
         phase("B_lift", lift_left, homes[receiver], cfg.dur_lift, CHECK_LIFTED),
-        # C: receiver pre-grasp -> approach -> squeeze (cube held at the lifted pose)
+        # C: receiver hover -> descent -> approach -> squeeze (cube held lifted)
+        phase("C0_receiver_hover", lift_left_hold, hover_right, cfg.dur_hover),
         phase("C1_receiver_pregrasp", lift_left_hold, pre_right, cfg.dur_receiver_pregrasp),
         phase("C2_receiver_approach", lift_left_hold, grasp_right, cfg.dur_approach),
         phase(
