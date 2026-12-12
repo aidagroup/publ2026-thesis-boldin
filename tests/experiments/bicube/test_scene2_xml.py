@@ -86,6 +86,9 @@ def test_gripper_couple_equalities(root) -> None:
         assert eq.get("joint1") == f"{side}_left_clamp"
         assert eq.get("joint2") == f"{side}_right_clamp"
         assert _floats(eq.get("polycoef"))[1] == -1.0  # left = -right
+        # stiff couple: the soft compiler default lets the slave jaw lag the
+        # master under squeeze load
+        assert _floats(eq.get("solref")) == _floats(str(CFG.couple_solref)[1:-1].replace(", ", " "))
 
 
 def test_table_and_cube_bodies(root) -> None:
@@ -197,5 +200,13 @@ def test_all_clamp_geoms_are_finger_class(root) -> None:
         contype = CONT_LEFT_FINGER if side == "left" else CONT_RIGHT_FINGER
         assert int(g.get("contype")) == contype, name
         assert float(g.get("friction").split()[0]) == pytest.approx(CFG.finger_friction), name
+        # stiff finger-cubelet contact: MuJoCo averages solref across the
+        # pair, so soft finger geoms would collapse the squeeze press
+        assert _floats(g.get("solref")) == _floats(
+            str(CFG.finger_solref)[1:-1].replace(", ", " ")
+        ), name
+        assert _floats(g.get("solimp")) == _floats(
+            str(CFG.finger_solimp)[1:-1].replace(", ", " ")
+        ), name
         count += 1
     assert count >= 8  # pad + finger boxes per jaw, both arms

@@ -84,6 +84,25 @@ class Scene2Config:
 
     # -- contact/collision parameters -----------------------------------------
     finger_friction: float = 1.5  # slide friction of pads/fingers vs the cube
+    # pad/finger-cubelet contact stiffness: MuJoCo averages the two geoms'
+    # solref into the contact (equal priority, solmix 1), so the finger-class
+    # geoms must carry the same short time constant as the upgraded cubelets —
+    # with the compiler default (0.02, 1) the pair contact stays soft
+    # (~0.15 N/mm), the squeeze press collapses to ~0.3 N per pad and the
+    # cube slips out of the jaws mid-lift.
+    finger_solref: tuple[float, float] = (0.004, 1.0)
+    # sharp impedance: full stiffness by ~0.3 mm penetration, dmax near 1 —
+    # the squeeze press is k_contact-limited, and a soft impedance would need
+    # millimetres of pad penetration (wedge contacts, weak normal force)
+    finger_solimp: tuple[float, float, float] = (0.95, 0.999, 0.0003)
+    # gripper jaw-couple (mimic) equality stiffness: the compiler default
+    # (0.02, 1) lets the slave jaw lag the master by ~0.2 mm under load.
+    couple_solref: tuple[float, float] = (0.005, 1.0)
+    # frictional-to-normal constraint impedance ratio; MuJoCo's regularized
+    # friction creeps under loads well below the cone limit with the default
+    # ratio 1 (the cube slides down the pads at ~10 mm/s under a 15 N
+    # friction capacity); 10+ makes the friction constraints effectively stick
+    solver_impratio: float = 10.0
     cubelet_condim: int = 3  # the cube asset ships frictionless (condim=1)
     cubelet_friction: float = 1.0
     # pad-cubelet contact stiffness: MuJoCo soft contacts scale stiffness with
@@ -115,6 +134,15 @@ class Scene2Config:
     grasp_tilt_rad: float = math.radians(
         90.0
     )  # fingers straight down: the finger bodies clear the cube
+    # per-arm tilt override for the receiver: at tilt < 90 both grippers'
+    # wrist housings lean toward their own bases, which is what lets the two
+    # arms dual-grip the cube at y = +-31 mm at all — the housings are ~200 mm
+    # tall and their facing edges collide around z ~ +180 mm at tilt 90
+    # (~200 N contacts blocked the receiver's approach). The pad press normal
+    # stays along the cube face normal for any tilt (the pitch is about world
+    # x), so the grasp quality is unchanged; the receiver tilt costs IK
+    # reach margin, hence 80, not less.
+    receiver_tilt_rad: float | None = None
     grasp_offset_y: float = 0.031  # site y at grasp (pads overlap the side faces)
     approach_depth: float = 0.02  # pre-grasp back-off along the finger direction
     lift_height: float = 0.05
@@ -160,3 +188,9 @@ class Scene2Config:
         deeper close.
         """
         return BiCubeConfig().pitch - self.close_q_clearance
+
+    def tilt_for(self, side: str) -> float:
+        """Grasp tilt of one arm (the receiver may lean out per `receiver_tilt_rad`)."""
+        if side == "right" and self.receiver_tilt_rad is not None:
+            return self.receiver_tilt_rad
+        return self.grasp_tilt_rad

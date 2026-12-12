@@ -122,7 +122,9 @@ class TwoArmCubeEnv:
 
     def _seed_fallbacks(self, side: str, warm: np.ndarray) -> list[np.ndarray]:
         """Seed ladder for one IK solve: analytic (in solve_with_seeds), warm,
-        home, then keyframe jitter."""
+        home, then keyframe jitter. The ladder is generous because the working
+        grasp/hover postures sit near the workspace edge and individual seeds
+        frequently fail to converge."""
         rng = np.random.default_rng(int(abs(float(warm[self.iks[side].qpos_adr[1]])) * 1e6) + 17)
         return [
             self._home_q[side],
@@ -132,7 +134,7 @@ class TwoArmCubeEnv:
                     self.iks[side].jnt_range[:, 0],
                     self.iks[side].jnt_range[:, 1],
                 )
-                for _ in range(8)
+                for _ in range(24)
             ],
         ]
 

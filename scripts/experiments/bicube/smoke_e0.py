@@ -48,6 +48,12 @@ def main() -> int:
         help="override the grasp tilt (90 = fingers straight down)",
     )
     parser.add_argument(
+        "--tilt-right-deg",
+        type=float,
+        default=None,
+        help="override the receiver arm's grasp tilt separately",
+    )
+    parser.add_argument(
         "--lift-mm",
         type=float,
         default=None,
@@ -88,6 +94,8 @@ def main() -> int:
         kwargs["close_q_clearance"] = args.close_clearance_mm / 1000.0
     if args.tilt_deg is not None:
         kwargs["grasp_tilt_rad"] = math.radians(args.tilt_deg)
+    if args.tilt_right_deg is not None:
+        kwargs["receiver_tilt_rad"] = math.radians(args.tilt_right_deg)
     if args.lift_mm is not None:
         kwargs["lift_height"] = args.lift_mm / 1000.0
     if args.pad_friction is not None:

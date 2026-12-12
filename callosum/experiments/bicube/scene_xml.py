@@ -184,6 +184,12 @@ def _transform_arm(
         geom.set("rgba", tint)
         if is_finger:
             geom.set("friction", f"{_fmt(cfg.finger_friction)} 0.005 0.0001")
+            # Contact stiffness: MuJoCo averages solref across the contact
+            # pair, so the finger geoms must be stiff themselves or they
+            # drag the pad-cubelet contact down to the soft compiler default
+            # (see scene_config.finger_solref).
+            geom.set("solref", _fmt_seq(np.asarray(cfg.finger_solref)))
+            geom.set("solimp", _fmt_seq(np.asarray(cfg.finger_solimp)))
 
     # EE site on the wrist (link5_1): the TCP whose pose the oracle commands.
     wrist = mount.find(f".//body[@name='{prefix}link5_1']")
@@ -228,6 +234,9 @@ def _transform_arm(
     for eq in urdf_mjcf.iter("equality"):
         for child in list(eq):
             child.set("name", prefix + child.get("name", "couple"))
+            # Stiff jaw couple: the mimic equality must not lag under squeeze
+            # load (default solref is the soft 0.02 s compiler default).
+            child.set("solref", _fmt_seq(np.asarray(cfg.couple_solref)))
             # Remap element references onto the prefixed names.
             for ref in ("joint1", "joint2", "body1", "body2"):
                 if child.get(ref):
@@ -319,6 +328,10 @@ def build_scene_xml(cfg: Scene2Config, urdf_mjcf: str | ET.Element) -> str:
             "timestep": _fmt(BiCubeConfig().timestep),
             "integrator": "implicitfast",
             "gravity": f"0 0 {_fmt(-9.81)}",
+            # stiff friction constraints: without this the regularized
+            # friction creeps and the cube slides out of the jaws under a
+            # squeeze far below the Coulomb limit (see scene_config)
+            "impratio": _fmt(cfg.solver_impratio),
         },
     )
     visual = ET.SubElement(root, "visual")
