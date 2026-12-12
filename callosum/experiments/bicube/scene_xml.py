@@ -269,6 +269,13 @@ def _extract_cube(cfg: Scene2Config) -> dict[str, list[ET.Element]]:
             )
             geom.set("condim", str(cfg.cubelet_condim))
             geom.set("friction", f"{_fmt(cfg.cubelet_friction)} 0.005 0.0001")
+            # MuJoCo's soft contact scales stiffness with the constraint's
+            # effective mass: the light gripper jaws get k ~ 100 N/m at the
+            # default solref, so a full close presses with ~0.1 N and the cube
+            # slips out of the fingers. A short time constant makes the
+            # pad-cubelet contact stiff enough to carry the squeeze.
+            geom.set("solref", _fmt_seq(np.asarray(cfg.cubelet_solref)))
+            geom.set("solimp", _fmt_seq(np.asarray(cfg.cubelet_solimp)))
 
     equalities = []
     for eq in root.find("equality"):

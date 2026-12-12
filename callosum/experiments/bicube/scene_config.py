@@ -86,6 +86,11 @@ class Scene2Config:
     finger_friction: float = 1.5  # slide friction of pads/fingers vs the cube
     cubelet_condim: int = 3  # the cube asset ships frictionless (condim=1)
     cubelet_friction: float = 1.0
+    # pad-cubelet contact stiffness: MuJoCo soft contacts scale stiffness with
+    # effective mass, so the light jaws need a short time constant to press
+    # with newtons instead of ~0.1 N (see scene_xml cubelet upgrade)
+    cubelet_solref: tuple[float, float] = (0.004, 1.0)
+    cubelet_solimp: tuple[float, float, float] = (0.95, 0.99, 0.001)
     # welds may need more strength under gravity + grasp loads than in the
     # gravity-free G1 probe; these override the cube XML inside the scene only.
     weld_solref: tuple[float, float] = (0.005, 1.0)

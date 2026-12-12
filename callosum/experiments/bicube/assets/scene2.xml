@@ -124,35 +124,35 @@
     </body>
     <body name="nX_nY_nZ" pos="-0.01425 -0.01425 -0.01425">
       <freejoint name="nX_nY_nZ_free" />
-      <geom name="nX_nY_nZ_geom" type="mesh" mesh="nX_nY_nZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="nX_nY_nZ_geom" type="mesh" mesh="nX_nY_nZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
     <body name="nX_nY_pZ" pos="-0.01425 -0.01425 0.01425">
       <freejoint name="nX_nY_pZ_free" />
-      <geom name="nX_nY_pZ_geom" type="mesh" mesh="nX_nY_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="nX_nY_pZ_geom" type="mesh" mesh="nX_nY_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
     <body name="nX_nZ_pY" pos="-0.01425 0.01425 -0.01425">
       <freejoint name="nX_nZ_pY_free" />
-      <geom name="nX_nZ_pY_geom" type="mesh" mesh="nX_nZ_pY" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="nX_nZ_pY_geom" type="mesh" mesh="nX_nZ_pY" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
     <body name="nX_pY_pZ" pos="-0.01425 0.01425 0.01425">
       <freejoint name="nX_pY_pZ_free" />
-      <geom name="nX_pY_pZ_geom" type="mesh" mesh="nX_pY_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="nX_pY_pZ_geom" type="mesh" mesh="nX_pY_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
     <body name="nY_nZ_pX" pos="0.01425 -0.01425 -0.01425">
       <freejoint name="nY_nZ_pX_free" />
-      <geom name="nY_nZ_pX_geom" type="mesh" mesh="nY_nZ_pX" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="nY_nZ_pX_geom" type="mesh" mesh="nY_nZ_pX" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
     <body name="nY_pX_pZ" pos="0.01425 -0.01425 0.01425">
       <freejoint name="nY_pX_pZ_free" />
-      <geom name="nY_pX_pZ_geom" type="mesh" mesh="nY_pX_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="nY_pX_pZ_geom" type="mesh" mesh="nY_pX_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
     <body name="nZ_pX_pY" pos="0.01425 0.01425 -0.01425">
       <freejoint name="nZ_pX_pY_free" />
-      <geom name="nZ_pX_pY_geom" type="mesh" mesh="nZ_pX_pY" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="nZ_pX_pY_geom" type="mesh" mesh="nZ_pX_pY" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
     <body name="pX_pY_pZ" pos="0.01425 0.01425 0.01425">
       <freejoint name="pX_pY_pZ_free" />
-      <geom name="pX_pY_pZ_geom" type="mesh" mesh="pX_pY_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" />
+      <geom name="pX_pY_pZ_geom" type="mesh" mesh="pX_pY_pZ" material="sticker" mass="0.0075" condim="3" contype="16" conaffinity="47" friction="1 0.005 0.0001" solref="0.004 1" solimp="0.95 0.99 0.001" />
     </body>
   </worldbody>
   <equality>
