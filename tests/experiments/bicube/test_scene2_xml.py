@@ -1,5 +1,6 @@
 """Structural tests of the committed two-arm scene MJCF (pure ElementTree)."""
 
+import math
 import pathlib
 import xml.etree.ElementTree as ET
 
@@ -47,15 +48,21 @@ def test_two_mounted_arms(root) -> None:
     world = root.find("worldbody")
     arms = {b.get("name"): b for b in world if b.get("name", "").endswith("base_link")}
     assert set(arms) == {"left_base_link", "right_base_link"}
+    # adjacent-faces layout: left on -y (azimuth 270), right on +x (azimuth 0)
     left = _floats(arms["left_base_link"].get("pos"))
     right = _floats(arms["right_base_link"].get("pos"))
     cfg_dist = CFG.arm_dist
+    assert left[0] == pytest.approx(0.0, abs=1e-9)
     assert left[1] == pytest.approx(-cfg_dist)
-    assert right[1] == pytest.approx(cfg_dist)
+    assert right[0] == pytest.approx(cfg_dist)
+    assert right[1] == pytest.approx(0.0, abs=1e-9)
     assert left[2] == right[2] == pytest.approx(CFG.arm_base_z)
-    # left mount is yawed by pi (facing +y), right faces -y
-    assert _floats(arms["left_base_link"].get("quat")) == [0.0, 0.0, 0.0, 1.0]
-    assert _floats(arms["right_base_link"].get("quat")) == [1.0, 0.0, 0.0, 0.0]
+    # mount yaw = azimuth - 90 deg: left faces +y (yaw pi), right faces -x
+    # (yaw -pi/2)
+    left_q = _floats(arms["left_base_link"].get("quat"))
+    right_q = _floats(arms["right_base_link"].get("quat"))
+    assert left_q == pytest.approx([math.cos(math.pi / 2), 0.0, 0.0, math.sin(math.pi / 2)])
+    assert right_q == pytest.approx([math.cos(-math.pi / 4), 0.0, 0.0, math.sin(-math.pi / 4)])
 
 
 def test_both_arms_have_ee_sites_and_full_servos(root) -> None:

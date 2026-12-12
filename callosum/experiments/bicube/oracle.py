@@ -28,6 +28,7 @@ CHECK_HOLDER_GRIP = "holder_grip"  # both holder pads touch the cube
 CHECK_LIFTED = "lifted"  # the cube followed the 5 cm lift
 CHECK_RECEIVER_GRIP = "receiver_grip"  # both receiver pads touch the cube
 CHECK_RELEASED = "released_to_receiver"  # holder released; cube still held
+CHECK_PLACED = "placed_on_table"  # holder released; the cube rests on the table
 
 
 @dataclass(frozen=True)
@@ -60,30 +61,52 @@ class CubePose:
 def _arm_target_for_cube(
     cube: CubePose, side: str, offset_y: float, z_lift: float, cfg: Scene2Config, gripper_q: float
 ) -> ArmTarget:
-    """EE pose for grasping the cube's +-x faces from the given side."""
+    """EE pose for grasping the faces at one arm's approach azimuth.
+
+    The TCP sits ``offset_y`` from the cube centre along the arm's base
+    direction (its approach azimuth); the jaws close perpendicular to that
+    direction, pressing the two opposite faces, and the fingers descend onto
+    the face on the arm's side.
+    """
     c = np.asarray(cube.center, dtype=float)
-    r_y = logic.quat_rotate(logic.quat_about_axis("z", cube.yaw_rad), np.array([0.0, 1.0, 0.0]))
-    sign = -1.0 if side == "left" else 1.0
+    # the approach direction yaws with the cube (the grasp orientation does)
+    base_dir = logic.quat_rotate(
+        logic.quat_multiply(
+            logic.quat_about_axis("z", cube.yaw_rad),
+            logic.quat_about_axis("z", cfg.azimuth_rad(side)),
+        ),
+        np.array([1.0, 0.0, 0.0]),
+    )
     # grasp_z_offset shifts the grasp band on the cube faces (negative = lower
     # band: keeps the finger bodies clear of the top face for a deeper close).
-    pos = c + r_y * (sign * offset_y) + np.array([0.0, 0.0, z_lift + cfg.grasp_z_offset])
-    quat = grasp_quat_world(side, cube.yaw_rad, cfg.tilt_for(side))
+    pos = c + base_dir * offset_y + np.array([0.0, 0.0, z_lift + cfg.grasp_z_offset])
+    quat = grasp_quat_world(side, cube.yaw_rad, cfg.tilt_for(side), cfg.azimuth_rad(side))
     return ArmTarget(tuple(float(v) for v in pos), tuple(float(v) for v in quat), gripper_q)
 
 
 def home_target(side: str, z: float, cfg: Scene2Config) -> ArmTarget:
     """Open-jaws home pose of one arm (no cube interaction).
 
+    The home sits ``home_offset_y`` out along the arm's own base direction.
     The hand is rolled 180 degrees about its own y axis relative to the grasp
     orientation: the wrist housing then hangs over the arm's OWN base instead
     of over the shared workspace, which keeps the two arms' housings clear of
-    each other while one arm lifts.
+    each other while the other arm lifts.
     """
-    sign = -1.0 if side == "left" else 1.0
-    quat = grasp_quat_world(side, 0.0, cfg.tilt_for(side))
+    base_dir = logic.quat_rotate(
+        logic.quat_about_axis("z", cfg.azimuth_rad(side)), np.array([1.0, 0.0, 0.0])
+    )
+    quat = grasp_quat_world(side, 0.0, cfg.tilt_for(side), cfg.azimuth_rad(side))
     quat = logic.quat_multiply(quat, logic.quat_about_axis("y", math.pi))
+    pos = np.asarray(
+        [
+            base_dir[0] * cfg.home_offset_y,
+            base_dir[1] * cfg.home_offset_y,
+            z,
+        ]
+    )
     return ArmTarget(
-        (0.0, sign * cfg.home_offset_y, z), tuple(float(v) for v in quat), cfg.gripper_open_q
+        tuple(float(v) for v in pos), tuple(float(v) for v in quat), cfg.gripper_open_q
     )
 
 
@@ -115,29 +138,31 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
     # Lift in short vertical segments with xy pinned to the grasp point: a
     # single 3 cm joint-space arc pulls the TCP back toward the arm mid-lift,
     # the pad press opens and the cube slips out of the fingers.
-    lift_step = cfg.lift_height / 3.0
-    lift_lefts = [
-        ArmTarget(
-            (
-                grasp_left.pos[0],
-                grasp_left.pos[1],
-                grasp_left.pos[2] + lift_step * (i + 1),
-            ),
-            grasp_left.quat,
-            cfg.gripper_close_q,
-        )
-        for i in range(3)
-    ]
-    lift_left = lift_lefts[-1]
-    lift_left_hold = ArmTarget(lift_left.pos, lift_left.quat, cfg.gripper_close_q)
-    # three control-quanta segments covering cfg.lift_height
-    lift_seg_dur = round((cfg.dur_lift / 3.0) / cfg.control_dt) * cfg.control_dt
-    grasp_right, pre_right = _grasp_and_pregrasp(
-        cube, receiver, cfg.lift_height, cfg, cfg.gripper_open_q
-    )
+    n_seg = cfg.lift_segments
+    lift_step = cfg.lift_height / n_seg
+
+    def vertical_series(grasp: ArmTarget) -> list[ArmTarget]:
+        """Grasp z raised in pinned-xy steps (short joint arcs, no ratchet)."""
+        return [
+            ArmTarget(
+                (grasp.pos[0], grasp.pos[1], grasp.pos[2] + lift_step * (i + 1)),
+                grasp.quat,
+                cfg.gripper_close_q,
+            )
+            for i in range(n_seg)
+        ]
+
+    lift_lefts = vertical_series(grasp_left)
+    # lower the cube back onto the table (release happens at the grasp pose)
+    lower_lefts = list(reversed(lift_lefts))
+    lift_seg_dur = round((cfg.dur_lift / n_seg) / cfg.control_dt) * cfg.control_dt
+    # the receiver grasps the cube at the table (band 0) and lifts it alone
+    grasp_right, pre_right = _grasp_and_pregrasp(cube, receiver, 0.0, cfg, cfg.gripper_open_q)
     squeeze_right = ArmTarget(grasp_right.pos, grasp_right.quat, cfg.gripper_close_q)
+    lift_rights = vertical_series(grasp_right)
     home_left = homes[holder]
-    home_right_hold = ArmTarget(homes[receiver].pos, homes[receiver].quat, cfg.gripper_close_q)
+    # G_settle keeps the receiver at its final lifted pose (see below), so the
+    # receiver's home pose is only used during the holder's A-D phases.
 
     # Hover phases: swing home->pregrasp at grasp altitude sweeps the open
     # gripper through the cube's neighbourhood and knocks the cube away, and a
@@ -148,74 +173,65 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
         cube, holder, cfg.grasp_offset_y + cfg.hover_backoff, 0.0, cfg, cfg.gripper_open_q
     )
     hover_right = _arm_target_for_cube(
-        cube,
-        receiver,
-        cfg.grasp_offset_y + cfg.hover_backoff,
-        cfg.lift_height,
-        cfg,
-        cfg.gripper_open_q,
+        cube, receiver, cfg.grasp_offset_y + cfg.hover_backoff, 0.0, cfg, cfg.gripper_open_q
     )
 
-    # The receiver parks FIRST, while the holder is still at home: each arm's
-    # wrist housing is a ~200 mm upright mast over its gripper, and two
-    # simultaneous upright masts over a 57 mm cube cannot clear each other
-    # (~200 N plate contacts blocked every after-lift approach of the
-    # receiver). With the receiver already parked around the lifted-cube
-    # grasp pose, the holder grasps and lifts the cube *between* the parked
-    # open jaws (8.5 mm lateral clearance), the receiver closes on the lifted
-    # cube, and the holder releases — the transfer stays a real air handoff.
-    # Every transit keeps the plate upright and on its own side: the wrist
-    # roll happens at home (rolling mid-transit tips the plate across the
-    # workspace centre into the other arm's plate), and the release happens
-    # in place (retreating while rolling would tip the plate the same way).
-    rotate_right = ArmTarget(homes[receiver].pos, grasp_right.quat, cfg.gripper_open_q)
-    swing_right = ArmTarget(
-        (hover_right.pos[0], hover_right.pos[1], pre_right.pos[2]),
-        grasp_right.quat,
-        cfg.gripper_open_q,
-    )
-    park_right = ArmTarget(grasp_right.pos, grasp_right.quat, cfg.gripper_open_q)
+    # TABLE-MEDIATED TRANSFER (planner fallback (b)). The link5 wrist plate of
+    # each SO-ARM101 is a ~200 mm upright mast whose collision volume hangs
+    # ~85 mm over the cube centre from its TCP (measured: ~200 N plate-plate
+    # contacts at any azimuth pair, in every transit and in the dual-grip pose
+    # itself), so an in-air simultaneous dual-grip of a 57 mm cube is
+    # geometrically impossible with the stock collision geometry. The transfer
+    # therefore goes through the table: the holder grasps, demonstrates the
+    # lift, lowers the cube back down and releases; only then (holder parked
+    # at home, plates mutually clear) does the receiver approach, grasp and
+    # lift the cube to the final height. Every wrist roll happens at home and
+    # every transit keeps the plate upright on its own side.
     rotate_left = ArmTarget(home_left.pos, grasp_left.quat, cfg.gripper_open_q)
     release_left = ArmTarget(grasp_left.pos, grasp_left.quat, cfg.gripper_open_q)
-    # The holder retreats in the grasp orientation (housing on its own side)
-    # and rolls the wrist only at home, clear of the receiver's parked pose.
     retreat_left = ArmTarget(home_left.pos, grasp_left.quat, cfg.gripper_open_q)
+    rotate_right = ArmTarget(homes[receiver].pos, grasp_right.quat, cfg.gripper_open_q)
 
-    # A: the receiver rotates its wrist at home, swings in upright, and
-    # parks its open jaws around the (still empty) lifted-cube grasp pose
+    # A: holder rotates its wrist at home, then hover -> pregrasp -> approach
+    # -> squeeze (the receiver is parked at home the whole time)
     phases = [
-        phase("A0_receiver_rotate", homes[holder], rotate_right, cfg.dur_hover),
-        phase("A1_receiver_swing", homes[holder], swing_right, cfg.dur_hover),
-        phase("A2_receiver_pregrasp", homes[holder], pre_right, cfg.dur_receiver_pregrasp),
-        phase("A3_receiver_park", homes[holder], park_right, cfg.dur_approach),
-        # B: holder rotates its wrist at home, then hover -> pregrasp ->
-        # approach -> squeeze
-        phase("B0_holder_rotate", rotate_left, park_right, cfg.dur_hover),
-        phase("B1_holder_hover", hover_left, park_right, cfg.dur_hover),
-        phase("B2_holder_pregrasp", pre_left, park_right, cfg.dur_pregrasp),
-        phase("B3_holder_approach", grasp_left, park_right, cfg.dur_approach),
-        phase("B4_holder_squeeze", squeeze_left, park_right, cfg.dur_squeeze, CHECK_HOLDER_GRIP),
-        # C: lift the cube in three vertical segments (xy pinned); the cube
-        # rises between the receiver's parked open jaws
-        phase("C1_lift", lift_lefts[0], park_right, lift_seg_dur),
-        phase("C2_lift", lift_lefts[1], park_right, lift_seg_dur),
-        phase("C3_lift", lift_lefts[2], park_right, lift_seg_dur, CHECK_LIFTED),
-        # D: the receiver closes on the lifted cube (both arms hold it)
+        phase("A0_holder_rotate", rotate_left, homes[receiver], cfg.dur_hover),
+        phase("A1_holder_hover", hover_left, homes[receiver], cfg.dur_hover),
+        phase("A2_holder_pregrasp", pre_left, homes[receiver], cfg.dur_pregrasp),
+        phase("A3_holder_approach", grasp_left, homes[receiver], cfg.dur_approach),
         phase(
-            "D_receiver_squeeze",
-            lift_left_hold,
-            squeeze_right,
-            cfg.dur_squeeze,
-            CHECK_RECEIVER_GRIP,
+            "A4_holder_squeeze", squeeze_left, homes[receiver], cfg.dur_squeeze, CHECK_HOLDER_GRIP
         ),
-        # E: holder releases in place, retreats in the grasp orientation and
-        # rolls the wrist at home; receiver holds the cube alone
-        phase("E_release", release_left, squeeze_right, cfg.dur_release, CHECK_RELEASED),
-        phase("E2_retreat", retreat_left, squeeze_right, cfg.dur_hover),
-        phase("E3_roll_home", home_left, home_right_hold, cfg.dur_hover),
-        # F: settle 2 s, then the final success gates
-        phase("F_settle", home_left, home_right_hold, cfg.dur_settle),
     ]
+    # B: the holder lifts the cube (pinned-xy vertical segments)
+    for i, lift_tgt in enumerate(lift_lefts, start=1):
+        check = CHECK_LIFTED if i == n_seg else None
+        phases.append(phase(f"B{i}_lift", lift_tgt, homes[receiver], lift_seg_dur, check))
+    # C: the holder lowers the cube back onto the table
+    for i, lower_tgt in enumerate(lower_lefts, start=1):
+        phases.append(phase(f"C{i}_lower", lower_tgt, homes[receiver], lift_seg_dur))
+    # D: holder releases in place, retreats upright, rolls home
+    phases += [
+        phase("D_holder_release", release_left, homes[receiver], cfg.dur_release, CHECK_PLACED),
+        phase("D2_holder_retreat", retreat_left, homes[receiver], cfg.dur_hover),
+        phase("D3_holder_roll_home", home_left, homes[receiver], cfg.dur_hover),
+        # E: receiver rotates at home, then hover -> pregrasp -> approach ->
+        # squeeze (the holder is parked at home)
+        phase("E0_receiver_rotate", home_left, rotate_right, cfg.dur_hover),
+        phase("E1_receiver_hover", home_left, hover_right, cfg.dur_hover),
+        phase("E2_receiver_pregrasp", home_left, pre_right, cfg.dur_receiver_pregrasp),
+        phase("E3_receiver_approach", home_left, grasp_right, cfg.dur_approach),
+        phase(
+            "E4_receiver_squeeze", home_left, squeeze_right, cfg.dur_squeeze, CHECK_RECEIVER_GRIP
+        ),
+    ]
+    # F: the receiver lifts the cube to the final height
+    for i, lift_tgt in enumerate(lift_rights, start=1):
+        check = CHECK_LIFTED if i == n_seg else None
+        phases.append(phase(f"F{i}_receiver_lift", home_left, lift_tgt, lift_seg_dur, check))
+    # G: settle 2 s at the final lifted pose (the receiver must keep holding
+    # the cube up — sending it home here would drag the cube with it)
+    phases.append(phase("G_settle", home_left, lift_rights[-1], cfg.dur_settle))
     return phases
 
 

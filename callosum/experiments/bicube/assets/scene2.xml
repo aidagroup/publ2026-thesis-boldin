@@ -1,6 +1,6 @@
 <mujoco model="bicube2_scene2">
   <compiler angle="radian" autolimits="true" meshdir="../../../assets/so101_parallel_gripper" texturedir="../../../assets/rubik2" />
-  <option timestep="0.002" integrator="implicitfast" gravity="0 0 -9.81" impratio="10" />
+  <option timestep="0.002" integrator="implicitfast" gravity="0 0 -9.81" impratio="25" />
   <visual>
     <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0" />
     <global azimuth="180" elevation="-20" />
@@ -28,7 +28,7 @@
     <light pos="0 0 0.9" dir="0 0 -1" castshadow="false" />
     <light pos="0.5 -0.5 0.7" dir="-0.5 0.5 -1" castshadow="false" />
     <geom name="table" type="box" size="0.25 0.5 0.025" pos="0 0 0.025" rgba="0.35 0.32 0.30 1" contype="32" conaffinity="31" />
-    <body name="left_base_link" pos="0 -0.26 0.05" quat="0 0 0 1">
+    <body name="left_base_link" pos="-5.14351656e-17 -0.28 0.05" quat="6.123234e-17 0 0 1">
       <geom quat="1 0 0 0" type="mesh" rgba="0.55 0.75 0.55 1" mesh="base_link" name="left_base_link" contype="1" conaffinity="58" />
       <body name="left_link1_1" pos="-9.9e-05 -0.007243 0.027983">
         <inertial pos="-6.74952e-05 -0.0304904 0.0537666" quat="0.741279 0.0624238 -0.0421672 0.666956" mass="0.241847" diaginertia="0.00020148 0.00019497 9.255e-05" />
@@ -53,14 +53,14 @@
                 <body name="left_clamp_1" pos="-0.052134 -0.220077 -0.186037">
                   <inertial pos="0.0601695 0.144807 0.184483" quat="0.745779 0.661192 0.0475857 -0.0661413" mass="0.153812" diaginertia="8.63574e-05 7.31474e-05 4.04952e-05" />
                   <joint name="left_right_clamp" type="slide" range="0 0.037" actuatorfrcrange="-30 30" damping="0.1" frictionloss="0.05" axis="0.999848 -0.000154 0.017451" armature="0.02" />
-                  <geom name="left_clamp_1_pad" size="0.003 0.01245 0.0095" pos="0.055572 0.100754 0.185971" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
+                  <geom name="left_clamp_1_pad" size="0.003 0.01245 0.0175" pos="0.055572 0.100754 0.185971" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="left_clamp_1_finger" size="0.0069 0.02475 0.02225" pos="0.061172 0.137954 0.186221" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="0.052572 0.100704 0.185971" />
                 </body>
                 <body name="left_clamp_2" pos="0.072828 -0.222278 -0.183875">
                   <inertial pos="-0.0800042 0.14701 0.185068" quat="0.661192 0.745779 0.0661413 -0.0475857" mass="0.153812" diaginertia="8.63574e-05 7.31474e-05 4.04952e-05" />
                   <joint name="left_left_clamp" type="slide" range="-0.038 0" actuatorfrcrange="-30 30" damping="0.1" frictionloss="0.05" axis="0.999848 -0.000154 0.017451" armature="0.02" />
-                  <geom name="left_clamp_2_pad" size="0.003 0.01245 0.0095" pos="-0.07539 0.102955 0.183809" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
+                  <geom name="left_clamp_2_pad" size="0.003 0.01245 0.0175" pos="-0.07539 0.102955 0.183809" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="left_clamp_2_finger" size="0.007 0.02475 0.02275" pos="-0.08139 0.140155 0.183559" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="-0.07239 0.102905 0.183809" />
                 </body>
@@ -71,7 +71,7 @@
         </body>
       </body>
     </body>
-    <body name="right_base_link" pos="0 0.26 0.05" quat="1 0 0 0">
+    <body name="right_base_link" pos="0.28 0 0.05" quat="0.707106781 0 0 -0.707106781">
       <geom quat="1 0 0 0" type="mesh" rgba="0.55 0.65 0.85 1" mesh="base_link" name="right_base_link" contype="2" conaffinity="53" />
       <body name="right_link1_1" pos="-9.9e-05 -0.007243 0.027983">
         <inertial pos="-6.74952e-05 -0.0304904 0.0537666" quat="0.741279 0.0624238 -0.0421672 0.666956" mass="0.241847" diaginertia="0.00020148 0.00019497 9.255e-05" />
@@ -96,14 +96,14 @@
                 <body name="right_clamp_1" pos="-0.052134 -0.220077 -0.186037">
                   <inertial pos="0.0601695 0.144807 0.184483" quat="0.745779 0.661192 0.0475857 -0.0661413" mass="0.153812" diaginertia="8.63574e-05 7.31474e-05 4.04952e-05" />
                   <joint name="right_right_clamp" type="slide" range="0 0.037" actuatorfrcrange="-30 30" damping="0.1" frictionloss="0.05" axis="0.999848 -0.000154 0.017451" armature="0.02" />
-                  <geom name="right_clamp_1_pad" size="0.003 0.01245 0.0095" pos="0.055572 0.100754 0.185971" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
+                  <geom name="right_clamp_1_pad" size="0.003 0.01245 0.0175" pos="0.055572 0.100754 0.185971" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="right_clamp_1_finger" size="0.0069 0.02475 0.02225" pos="0.061172 0.137954 0.186221" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="0.052572 0.100704 0.185971" />
                 </body>
                 <body name="right_clamp_2" pos="0.072828 -0.222278 -0.183875">
                   <inertial pos="-0.0800042 0.14701 0.185068" quat="0.661192 0.745779 0.0661413 -0.0475857" mass="0.153812" diaginertia="8.63574e-05 7.31474e-05 4.04952e-05" />
                   <joint name="right_left_clamp" type="slide" range="-0.038 0" actuatorfrcrange="-30 30" damping="0.1" frictionloss="0.05" axis="0.999848 -0.000154 0.017451" armature="0.02" />
-                  <geom name="right_clamp_2_pad" size="0.003 0.01245 0.0095" pos="-0.07539 0.102955 0.183809" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
+                  <geom name="right_clamp_2_pad" size="0.003 0.01245 0.0175" pos="-0.07539 0.102955 0.183809" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="right_clamp_2_finger" size="0.007 0.02475 0.02275" pos="-0.08139 0.140155 0.183559" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" friction="1.5 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="-0.07239 0.102905 0.183809" />
                 </body>

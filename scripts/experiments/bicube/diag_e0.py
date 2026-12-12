@@ -54,7 +54,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--phases",
         type=str,
-        default="B2,B3,C1,C2,C3,D",
+        default="A4,B3,D,E4,F3",
         help="comma-separated phase-name prefixes to print ticks for",
     )
     return p.parse_args()
@@ -158,8 +158,6 @@ class GripperProbe:
         xhat = np.asarray(d.site_xmat[self.site]).reshape(3, 3)[:, 0]
         cube_c = np.asarray(d.xpos[self.cube_root], dtype=float)
         cube_proj = float(cube_c @ xhat)
-        q1 = float(d.qpos[self.master_qadr])
-        q2 = float(d.qpos[self.slave_qadr])
         pads = []
         for j, (gid, hx) in enumerate(zip(self.pads, self.pad_half_x)):
             Rg = np.asarray(d.geom_xmat[gid]).reshape(3, 3)
@@ -221,6 +219,10 @@ class GripperProbe:
             )
         site_z = float(d.site_xpos[self.site][2])
         pad_z = 0.5 * (float(d.geom_xpos[self.pads[0]][2]) + float(d.geom_xpos[self.pads[1]][2]))
+        site_xy = np.asarray(d.site_xpos[self.site][:2], dtype=float)
+        cube_xy = cube_c[:2] - site_xy
+        act_f = float(d.actuator_force[self.act])
+        ctrl = 1000.0 * float(d.ctrl[self.act])
         # arm tracking: worst |qpos - ctrl| over the 5 arm servos + limits hit
         jerr = 0.0
         jname = "-"
@@ -236,8 +238,10 @@ class GripperProbe:
             qv = float(d.qpos[qadr])
             if qv <= lo + 1e-4 or qv >= hi - 1e-4:
                 at_limit += 1
-        # contacts of this side's struct geoms (what blocks the arm)
+        # contacts of this side's struct geoms (what blocks the arm) plus any
+        # high-force contact anywhere (nothing may hide from the dump)
         side_hits: list[str] = []
+        big: list[str] = []
         aabb_dumped = getattr(self, "_aabb_dumped", False)
         for i in range(d.ncon):
             con = d.contact[i]
@@ -256,6 +260,7 @@ class GripperProbe:
                 label = f"{hit[0]}x{hit[1]}={f6[0]:.0f}N@({p[0]:.0f},{p[1]:.0f},{p[2]:.0f})mm"
                 if label not in side_hits:
                     side_hits.append(label)
+                big.append(f"{n1}x{n2}={f6[0]:.0f}N")
                 if not aabb_dumped:
                     aabb_dumped = True
                     for gid in (g1, g2):
@@ -267,8 +272,22 @@ class GripperProbe:
                             f"AABB {bn}: center ({c[0]:.0f},{c[1]:.0f},{c[2]:.0f}) r={rb:.0f}mm"
                         )
         self._aabb_dumped = aabb_dumped
-        # finger-body contacts with the cube (normal + vertical force sums)
+        for i in range(d.ncon):
+            con = d.contact[i]
+            g1, g2 = int(con.geom1), int(con.geom2)
+            n1 = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, g1) or "?"
+            n2 = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, g2) or "?"
+            f6 = np.zeros(6)
+            self.mj.mj_contactForce(m, d, i, f6)
+            if float(f6[0]) > 1.0:
+                label = f"ANY {n1}x{n2}={f6[0]:.0f}N"
+                if label not in big:
+                    big.append(label)
+        self._big = " ".join(big[:4]) or "-"
+        # finger-body contacts: with the cube (force sums) and with the world
+        # (the finger tips may reach the tabletop at the grasp band)
         ff_norm = ff_z = 0.0
+        finger_world = []
         for gid in self.finger_geoms:
             for i in range(d.ncon):
                 con = d.contact[i]
@@ -277,7 +296,14 @@ class GripperProbe:
                     other = int(con.geom2)
                 elif int(con.geom2) == gid:
                     other = int(con.geom1)
-                if other < 0 or int(m.geom_contype[other]) != CONT_CUBE:
+                if other < 0:
+                    continue
+                if int(m.geom_contype[other]) != CONT_CUBE:
+                    oname = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, other) or "?"
+                    f6 = np.zeros(6)
+                    self.mj.mj_contactForce(m, d, i, f6)
+                    if float(f6[0]) > 1.0:
+                        finger_world.append(f"{oname.split('_')[-1]}:{f6[0]:.0f}N")
                     continue
                 f6 = np.zeros(6)
                 self.mj.mj_contactForce(m, d, i, f6)
@@ -285,19 +311,20 @@ class GripperProbe:
                 fr = np.asarray(con.frame, dtype=float).reshape(3, 3)
                 ff_z += float((fr.T @ np.asarray(f6[:3], dtype=float))[2])
         return {
-            "q1_mm": 1000.0 * q1,
-            "q2_mm": -1000.0 * q2,
-            "act_f": float(d.actuator_force[self.act]),
-            "ctrl_mm": 1000.0 * float(d.ctrl[self.act]),
             "tcp_mm": 1000.0 * (site_z - float(env._cube_center_nominal[2])),
             "pad_mm": 1000.0 * (pad_z - float(env._cube_center_nominal[2])),
             "cube_dz_mm": 1000.0 * float(cube_c[2] - env._cube_center_nominal[2]),
             "fin_n": ff_norm,
             "fin_z": ff_z,
+            "fworld": " ".join(finger_world[:3]) or "-",
+            "cxy": (1000.0 * float(cube_xy[0]), 1000.0 * float(cube_xy[1])),
+            "act_f": act_f,
+            "ctrl_mm": ctrl,
             "jerr_mm": 1000.0 * jerr,
             "jname": jname,
             "at_limit": at_limit,
             "hits": " ".join(side_hits[:3]) or "-",
+            "big": self._big,
             "pads": pads,
         }
 
@@ -318,7 +345,9 @@ class GripperProbe:
             f"{p2['slip']:>5.0f} "
             f"{s['fin_n']:>6.2f} {s['fin_z']:>6.2f} "
             f"{s['tcp_mm']:>7.2f} {s['pad_mm']:>7.2f} {s['cube_dz_mm']:>7.2f} "
-            f"{s['jerr_mm']:>6.1f} {s['jname']:>16} {s['at_limit']:>4d}  {s['hits']}"
+            f"{s['cxy'][0]:>6.1f} {s['cxy'][1]:>6.1f} "
+            f"{s['act_f']:>6.2f} {s['ctrl_mm']:>6.2f} "
+            f"{s['jerr_mm']:>6.1f} {s['jname']:>16} {s['at_limit']:>4d} {s['fworld']:>24}  {s['hits']} | {s['big']}"
         )
 
 
@@ -327,7 +356,7 @@ def run_instrumented(
 ) -> None:
     """Copy of TwoArmCubeEnv.run_episode with per-tick gripper telemetry.
 
-    A phases print the receiver (it parks first); later phases the holder.
+    A-D phases print the holder; E/F/G phases print the receiver.
     """
     cfg = env.cfg
     mj = env._mj
@@ -342,7 +371,7 @@ def run_instrumented(
     print(f"couple eq solref={holder.eq_solref} solimp={holder.eq_solimp}")
 
     def probe_for(name: str) -> GripperProbe:
-        return receiver if name.startswith("A") else holder
+        return holder if name[0] in "ABCD" else receiver
 
     for ph in plan:
         tgt_q: dict[str, np.ndarray] = {}

@@ -75,8 +75,14 @@ class ArmIK:
         if prefix[:-1] not in SIDES:
             raise ValueError(f"prefix must be one of {SIDES} + '_', got {prefix!r}")
         self.prefix = prefix
-        # the left arm's mount is yawed by pi: express seed math in its local frame
-        self.base_yaw = math.pi if prefix[:-1] == "left" else 0.0
+        # The mount yaw of this arm's base (from the compiled model, so any
+        # base azimuth works): the seed math below is expressed in the base
+        # frame by undoing this yaw.
+        base_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, prefix + "base_link")
+        if base_bid < 0:
+            raise ValueError(f"body {prefix + 'base_link'!r} not found in the model")
+        mount_quat = np.asarray(model.body_quat[base_bid], dtype=float)  # (w, x, y, z)
+        self.base_yaw = 2.0 * math.atan2(float(mount_quat[3]), float(mount_quat[0]))
         self.site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, prefix + "ee")
         if self.site_id < 0:
             raise ValueError(f"site {prefix + 'ee'!r} not found in the model")
@@ -235,6 +241,31 @@ class ArmIK:
                 ),
             )
         q_arm = np.array([q1, *best, 0.0])
+        # The sagittal chain fixes the hand direction but not the wrist roll:
+        # roll the site about the hand axis so the jaw axis matches the
+        # target orientation (the roll amount depends on the base azimuth).
+        q_full0 = np.zeros(self.model.nq)
+        q_full0[self.qpos_adr] = q_arm
+        _, r0 = self.site_pose(q_full0)
+        hand_w = r0[:, 1]
+        jaw0 = r0[:, 0]
+        jaw_t = logic.quat_rotate(np.asarray(quat_target, dtype=float), np.array([1.0, 0.0, 0.0]))
+        delta = math.atan2(float(np.dot(np.cross(jaw0, jaw_t), hand_w)), float(np.dot(jaw0, jaw_t)))
+        r_target = np.empty(9)
+        self._mj.mju_quat2Mat(r_target, np.asarray(quat_target, dtype=float))
+        r_target = r_target.reshape(3, 3)
+        best_q5 = float(q_arm[4])
+        best_err = None
+        for cand in (delta, -delta):
+            q_try = q_arm.copy()
+            q_try[4] = float(np.clip(q_arm[4] + cand, self.jnt_range[4, 0], self.jnt_range[4, 1]))
+            q_full_try = np.zeros(self.model.nq)
+            q_full_try[self.qpos_adr] = q_try
+            _, r_try = self.site_pose(q_full_try)
+            err = float(np.linalg.norm(rotation_error(r_target, r_try)))
+            if best_err is None or err < best_err:
+                best_err, best_q5 = err, float(q_try[4])
+        q_arm[4] = best_q5
         q_arm = np.clip(q_arm, self.jnt_range[:, 0], self.jnt_range[:, 1])
         q_full[self.qpos_adr] = q_arm
         return q_full

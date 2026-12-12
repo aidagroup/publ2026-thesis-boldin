@@ -91,31 +91,31 @@ def oracle_targets(
     cfg: Scene2Config, cube_center: np.ndarray, yaw: float
 ) -> list[tuple[str, np.ndarray, np.ndarray]]:
     """(label, pos, quat) for every site pose the E0 oracle can command."""
-    r_y = logic.quat_rotate(logic.quat_about_axis("z", yaw), np.array([0.0, 1.0, 0.0]))
     z0 = float(cube_center[2])
     targets = []
-    for side, sign in (("left", -1.0), ("right", 1.0)):
-        quat = grasp_quat_world(side, yaw, cfg.grasp_tilt_rad)
+    for side in ("left", "right"):
+        az = cfg.azimuth_rad(side)
+        base_dir = np.array([math.cos(az), math.sin(az), 0.0])
+        quat = grasp_quat_world(side, yaw, cfg.grasp_tilt_rad, az)
         fingers = logic.quat_rotate(quat, np.array([0.0, -1.0, 0.0]))
         for tag in ("pregrasp", "grasp"):
             for jy in SITE_JITTER_Y:
                 for jz in SITE_JITTER_Z:
                     grasp = (
                         cube_center
-                        + r_y * (sign * (cfg.grasp_offset_y + jy))
+                        + base_dir * (cfg.grasp_offset_y + jy)
                         + np.array([0.0, 0.0, jz])
                     )
                     pos = grasp - cfg.approach_depth * fingers if tag == "pregrasp" else grasp
                     targets.append((f"{side}/{tag}", pos, quat))
         for jy in SITE_JITTER_Y:  # the lifted grasp (after the 5 cm lift)
-            grasp = cube_center + r_y * (sign * (cfg.grasp_offset_y + jy))
+            grasp = cube_center + base_dir * (cfg.grasp_offset_y + jy)
             targets.append((f"{side}/lifted", grasp + np.array([0.0, 0.0, cfg.lift_height]), quat))
-        home_sign = -1.0 if side == "left" else 1.0
         targets.append(
             (
                 f"{side}/home",
-                np.array([0.0, home_sign * cfg.home_offset_y, z0]),
-                grasp_quat_world(side, 0.0, cfg.grasp_tilt_rad),
+                base_dir * cfg.home_offset_y + np.array([0.0, 0.0, z0]),
+                grasp_quat_world(side, 0.0, cfg.grasp_tilt_rad, az),
             )
         )
     return targets

@@ -134,7 +134,7 @@ class TwoArmCubeEnv:
                     self.iks[side].jnt_range[:, 0],
                     self.iks[side].jnt_range[:, 1],
                 )
-                for _ in range(24)
+                for _ in range(150)
             ],
         ]
 
@@ -409,6 +409,11 @@ class TwoArmCubeEnv:
             self.pads_on_cube("right") < 1 or self.cube_center()[2] < nominal_z + 0.5 * lift
         ):
             return "release_failed"
+        elif ph.check == oracle.CHECK_PLACED and (
+            self.pads_on_cube("left") > 0
+            or abs(self.cube_center()[2] - nominal_z) > 0.5 * self.cfg.drop_z_margin
+        ):
+            return "place_failed"
         return None
 
     def _finish(

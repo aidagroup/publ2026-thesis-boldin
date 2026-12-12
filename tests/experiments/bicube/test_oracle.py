@@ -24,46 +24,76 @@ def plan() -> list[oracle.Phase]:
 def test_phase_order_and_names(plan) -> None:
     names = [p.name for p in plan]
     assert names == [
-        "A0_receiver_rotate",
-        "A1_receiver_swing",
-        "A2_receiver_pregrasp",
-        "A3_receiver_park",
-        "B0_holder_rotate",
-        "B1_holder_hover",
-        "B2_holder_pregrasp",
-        "B3_holder_approach",
-        "B4_holder_squeeze",
-        "C1_lift",
-        "C2_lift",
-        "C3_lift",
-        "D_receiver_squeeze",
-        "E_release",
-        "E2_retreat",
-        "E3_roll_home",
-        "F_settle",
+        "A0_holder_rotate",
+        "A1_holder_hover",
+        "A2_holder_pregrasp",
+        "A3_holder_approach",
+        "A4_holder_squeeze",
+        "B1_lift",
+        "B2_lift",
+        "B3_lift",
+        "B4_lift",
+        "B5_lift",
+        "B6_lift",
+        "C1_lower",
+        "C2_lower",
+        "C3_lower",
+        "C4_lower",
+        "C5_lower",
+        "C6_lower",
+        "D_holder_release",
+        "D2_holder_retreat",
+        "D3_holder_roll_home",
+        "E0_receiver_rotate",
+        "E1_receiver_hover",
+        "E2_receiver_pregrasp",
+        "E3_receiver_approach",
+        "E4_receiver_squeeze",
+        "F1_receiver_lift",
+        "F2_receiver_lift",
+        "F3_receiver_lift",
+        "F4_receiver_lift",
+        "F5_receiver_lift",
+        "F6_receiver_lift",
+        "G_settle",
     ]
 
 
 def test_phase_checks(plan) -> None:
     checks = [p.check for p in plan]
     assert checks == [
-        None,  # A0 receiver rotate
-        None,  # A1 receiver swing
-        None,  # A2 receiver pregrasp
-        None,  # A3 receiver park
-        None,  # B0 holder rotate
-        None,  # B1 holder hover
-        None,  # B2 holder pregrasp
-        None,  # B3 holder approach
+        None,  # A0 holder rotate
+        None,  # A1 holder hover
+        None,  # A2 holder pregrasp
+        None,  # A3 holder approach
         oracle.CHECK_HOLDER_GRIP,
-        None,  # C1 lift
-        None,  # C2 lift
+        None,  # B1 lift
+        None,  # B2 lift
+        None,  # B3 lift
+        None,  # B4 lift
+        None,  # B5 lift
         oracle.CHECK_LIFTED,
+        None,  # C1 lower
+        None,  # C2 lower
+        None,  # C3 lower
+        None,  # C4 lower
+        None,  # C5 lower
+        None,  # C6 lower
+        oracle.CHECK_PLACED,
+        None,  # D2 holder retreat
+        None,  # D3 holder roll home
+        None,  # E0 receiver rotate
+        None,  # E1 receiver hover
+        None,  # E2 receiver pregrasp
+        None,  # E3 receiver approach
         oracle.CHECK_RECEIVER_GRIP,
-        oracle.CHECK_RELEASED,
-        None,  # E2 retreat
-        None,  # E3 roll home
-        None,  # F settle
+        None,  # F1 receiver lift
+        None,  # F2 receiver lift
+        None,  # F3 receiver lift
+        None,  # F4 receiver lift
+        None,  # F5 receiver lift
+        oracle.CHECK_LIFTED,
+        None,  # G settle
     ]
 
 
@@ -78,42 +108,67 @@ def test_phase_durations_are_control_quanta(plan) -> None:
 
 def test_holder_grasps_before_receiver(plan) -> None:
     by_name = {p.name: p for p in plan}
-    # the receiver parks with open jaws and stays open until its squeeze
+    # the holder closes at its squeeze and holds through the lift/lower
     for name in (
-        "A0_receiver_rotate",
-        "A1_receiver_swing",
-        "A2_receiver_pregrasp",
-        "A3_receiver_park",
-        "B0_holder_rotate",
-        "B1_holder_hover",
-        "B2_holder_pregrasp",
-        "B3_holder_approach",
-        "B4_holder_squeeze",
-        "C1_lift",
-        "C2_lift",
-        "C3_lift",
-    ):
-        assert by_name[name].side_cmds["right"].gripper_q == CFG.gripper_open_q
-    assert by_name["D_receiver_squeeze"].side_cmds["right"].gripper_q == CFG.gripper_close_q
-    # the holder closes at its squeeze and stays closed through the lift and
-    # the receiver's squeeze, then reopens exactly at the in-place release
-    for name in (
-        "B4_holder_squeeze",
-        "C1_lift",
-        "C2_lift",
-        "C3_lift",
-        "D_receiver_squeeze",
+        "A4_holder_squeeze",
+        "B1_lift",
+        "B2_lift",
+        "B3_lift",
+        "B4_lift",
+        "B5_lift",
+        "B6_lift",
+        "C1_lower",
+        "C2_lower",
+        "C3_lower",
+        "C4_lower",
+        "C5_lower",
+        "C6_lower",
     ):
         assert by_name[name].side_cmds["left"].gripper_q == CFG.gripper_close_q
-    assert by_name["E_release"].side_cmds["left"].gripper_q == CFG.gripper_open_q
-    assert by_name["F_settle"].side_cmds["right"].gripper_q == CFG.gripper_close_q
+    assert by_name["D_holder_release"].side_cmds["left"].gripper_q == CFG.gripper_open_q
+    # the receiver stays open until its squeeze, then stays closed
+    for name in (
+        "A0_holder_rotate",
+        "A1_holder_hover",
+        "A2_holder_pregrasp",
+        "A3_holder_approach",
+        "A4_holder_squeeze",
+        "B1_lift",
+        "B2_lift",
+        "B3_lift",
+        "B4_lift",
+        "B5_lift",
+        "B6_lift",
+        "C1_lower",
+        "C2_lower",
+        "C3_lower",
+        "C4_lower",
+        "C5_lower",
+        "C6_lower",
+        "D_holder_release",
+        "D2_holder_retreat",
+        "D3_holder_roll_home",
+        "E0_receiver_rotate",
+        "E1_receiver_hover",
+        "E2_receiver_pregrasp",
+        "E3_receiver_approach",
+    ):
+        assert by_name[name].side_cmds["right"].gripper_q == CFG.gripper_open_q
+    for name in (
+        "E4_receiver_squeeze",
+        "F1_receiver_lift",
+        "F2_receiver_lift",
+        "F3_receiver_lift",
+        "G_settle",
+    ):
+        assert by_name[name].side_cmds["right"].gripper_q == CFG.gripper_close_q
 
 
 def test_grasp_site_follows_the_jittered_cube(plan) -> None:
     """The lift target = the grasp target raised by lift_height, same xy."""
     by_name = {p.name: p for p in plan}
-    grasp = by_name["B3_holder_approach"].side_cmds["left"]
-    lift = by_name["C3_lift"].side_cmds["left"]
+    grasp = by_name["A3_holder_approach"].side_cmds["left"]
+    lift = by_name["B6_lift"].side_cmds["left"]
     assert lift.pos[0] == pytest.approx(grasp.pos[0])
     assert lift.pos[1] == pytest.approx(grasp.pos[1])
     assert lift.pos[2] == pytest.approx(grasp.pos[2] + CFG.lift_height)
@@ -125,20 +180,26 @@ def test_grasp_site_follows_the_jittered_cube(plan) -> None:
     assert grasp.pos[2] == pytest.approx(c[2])
 
 
-def test_receiver_grasps_at_the_lifted_pose(plan) -> None:
+def test_receiver_grasps_at_the_table_pose(plan) -> None:
+    """The receiver's table-level grasp TCP sits along its own base direction."""
     by_name = {p.name: p for p in plan}
-    lift = by_name["C3_lift"].side_cmds["left"]
-    r_grasp = by_name["A3_receiver_park"].side_cmds["right"]
-    assert r_grasp.pos[2] == pytest.approx(lift.pos[2])
+    r_grasp = by_name["E3_receiver_approach"].side_cmds["right"]
     yaw = CUBE.yaw_rad
-    expected_y = CUBE.center[1] + CFG.grasp_offset_y * math.cos(yaw)
+    # the receiver stands on +x (azimuth 0): its TCP offset is along +x
+    expected_x = CUBE.center[0] + CFG.grasp_offset_y * math.cos(yaw)
+    expected_y = CUBE.center[1] + CFG.grasp_offset_y * math.sin(yaw)
+    assert r_grasp.pos[0] == pytest.approx(expected_x, abs=1e-9)
     assert r_grasp.pos[1] == pytest.approx(expected_y, abs=1e-9)
+    assert r_grasp.pos[2] == pytest.approx(CUBE.center[2] + CFG.grasp_z_offset, abs=1e-9)
+    # the receiver's final lift mirrors the holder's (same band, same height)
+    r_lift = by_name["F6_receiver_lift"].side_cmds["right"]
+    assert r_lift.pos[2] == pytest.approx(r_grasp.pos[2] + CFG.lift_height)
 
 
 def test_pregrasp_backs_off_along_fingers(plan) -> None:
     by_name = {p.name: p for p in plan}
-    pre = by_name["B2_holder_pregrasp"].side_cmds["left"]
-    grasp = by_name["B3_holder_approach"].side_cmds["left"]
+    pre = by_name["A2_holder_pregrasp"].side_cmds["left"]
+    grasp = by_name["A3_holder_approach"].side_cmds["left"]
     delta = np.asarray(grasp.pos) - np.asarray(pre.pos)
     assert np.linalg.norm(delta) == pytest.approx(CFG.approach_depth, abs=1e-9)
     # the back-off is along the finger direction (-y of the site frame)
@@ -154,7 +215,7 @@ def logic_rot(quat):
 
 def test_grasp_orientation_yaws_with_the_cube() -> None:
     """The site closing direction must stay perpendicular to the yawed faces."""
-    grasp = oracle.build_e0_plan(CUBE, CFG)[7].side_cmds["left"]
+    grasp = oracle.build_e0_plan(CUBE, CFG)[3].side_cmds["left"]
     yaw = CUBE.yaw_rad
     # the site x axis in world: apply the quat to (1, 0, 0)
     from callosum.experiments.bicube import logic
@@ -162,9 +223,22 @@ def test_grasp_orientation_yaws_with_the_cube() -> None:
     x_axis = logic.quat_rotate(np.asarray(grasp.quat), np.array([1.0, 0.0, 0.0]))
     expected = -logic.quat_rotate(logic.quat_about_axis("z", yaw), np.array([1.0, 0.0, 0.0]))
     assert x_axis == pytest.approx(expected, abs=1e-9)
-    assert grasp_quat_world("left", yaw, CFG.grasp_tilt_rad) == pytest.approx(
-        np.asarray(grasp.quat), abs=1e-12
-    )
+    assert grasp_quat_world(
+        "left", yaw, CFG.grasp_tilt_rad, CFG.azimuth_rad("left")
+    ) == pytest.approx(np.asarray(grasp.quat), abs=1e-12)
+
+
+def test_receiver_jaws_span_the_adjacent_faces() -> None:
+    """The +x receiver's jaw axis is the yawed world y (grips pY and nY)."""
+    plan = oracle.build_e0_plan(CUBE, CFG)
+    by_name = {p.name: p for p in plan}
+    grasp = by_name["E3_receiver_approach"].side_cmds["right"]
+    yaw = CUBE.yaw_rad
+    from callosum.experiments.bicube import logic
+
+    x_axis = logic.quat_rotate(np.asarray(grasp.quat), np.array([1.0, 0.0, 0.0]))
+    expected = -logic.quat_rotate(logic.quat_about_axis("z", yaw), np.array([0.0, 1.0, 0.0]))
+    assert x_axis == pytest.approx(expected, abs=1e-9)
 
 
 def test_plan_is_deterministic() -> None:
@@ -177,7 +251,7 @@ def test_plan_is_deterministic() -> None:
 def test_plan_duration_budget() -> None:
     """The full episode stays well under the ~40 s local sim budget."""
     dur = oracle.plan_duration_s(oracle.build_e0_plan(CUBE, CFG))
-    assert 8.0 < dur < 20.0
+    assert 8.0 < dur < 32.0
 
 
 def _mk(**kw):
@@ -228,7 +302,7 @@ def test_sides_contract() -> None:
     """The holder is the left arm and the receiver the right one in E0."""
     plan = oracle.build_e0_plan(CUBE, CFG)
     by_name = {p.name: p for p in plan}
-    assert set(by_name["B3_holder_approach"].side_cmds) == {"left", "right"}
+    assert set(by_name["A3_holder_approach"].side_cmds) == {"left", "right"}
     # the receiver's first motion target is its home pose
     home = oracle.home_target("right", CUBE.center[2] + CFG.home_lift_z, CFG)
-    assert by_name["A0_receiver_rotate"].side_cmds["right"].pos == home.pos
+    assert by_name["E0_receiver_rotate"].side_cmds["right"].pos == home.pos

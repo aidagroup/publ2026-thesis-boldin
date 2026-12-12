@@ -52,8 +52,9 @@ def test_analytic_seed_lands_near_target(env) -> None:
     """The closed-form seed is a useful basin selector for reachable poses."""
     solver = env.iks["right"]
     center = np.array([0.0, 0.0, CFG.table_top_z + PITCH])
-    quat = grasp_quat_world("right", 0.0, CFG.grasp_tilt_rad)
-    target = center + np.array([0.0, CFG.grasp_offset_y, 0.0])
+    quat = grasp_quat_world("right", 0.0, CFG.grasp_tilt_rad, CFG.azimuth_rad("right"))
+    # the receiver stands on +x (azimuth 0): its grasp TCP is offset along +x
+    target = center + np.array([CFG.grasp_offset_y, 0.0, 0.0])
     q_full = solver.analytic_seed(target, quat)
     q_arm = q_full[solver.qpos_adr]
     lo, hi = solver.jnt_range[:, 0], solver.jnt_range[:, 1]
@@ -93,8 +94,11 @@ def test_ik_solves_e0_key_targets(env) -> None:
             )
             solved += int(ok)
             total += 1
-            if ph.name == "E_settle":  # home poses must always solve
-                assert ok, f"home {side}: ep={1000 * ep:.1f} mm er={np.degrees(er):.1f} deg"
+            if ph.name in ("A0_holder_rotate", "D3_holder_roll_home", "E0_receiver_rotate"):
+                # rotate phases sit at the home poses: they must always solve
+                assert ok, (
+                    f"home {side} in {ph.name}: ep={1000 * ep:.1f} mm er={np.degrees(er):.1f} deg"
+                )
     # ~55% from static seeds; the in-episode warm-start chain covers the rest
     assert solved >= 0.5 * total, f"only {solved}/{total} plan targets solvable"
 

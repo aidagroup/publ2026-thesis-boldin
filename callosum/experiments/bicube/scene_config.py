@@ -48,8 +48,17 @@ class Scene2Config:
     # -- scene layout ---------------------------------------------------------
     table_top_z: float = 0.05  # height of the tabletop surface
     table_half: tuple[float, float, float] = (0.25, 0.5, 0.025)  # box half-sizes
-    arm_dist: float = 0.26  # base distance |y| of each arm from the cube centre
+    arm_dist: float = 0.28  # base distance of each arm from the cube centre
     arm_base_z: float = 0.05  # arms are bolted on the tabletop (== table_top_z)
+    # Per-arm approach azimuth (deg, world yaw of the base position from the
+    # cube centre): the left arm stays on -y (270, grips the +-x faces), the
+    # right arm stands on +x (0, grips the +-y faces) — the adjacent-faces
+    # layout. With the diametral +-y placement the two ~200 mm wrist plates
+    # overlapped in every handoff configuration (~200 N contacts, measured);
+    # at 90 deg azimuth each plate leans over its own face, which is also the
+    # layout the E1 layer turn needs (adjacent-face grips).
+    left_azimuth_deg: float = 270.0
+    right_azimuth_deg: float = 0.0
 
     # -- servo tuning (both arms) ---------------------------------------------
     # kp sized for gravity-load tracking: the extended arm carries ~3 N*m of
@@ -80,10 +89,18 @@ class Scene2Config:
     grasp_z_offset: float = 0.0
     # finger-clearance gap of the closing law: close_q = pitch - clearance
     # (2.14 mm keeps the finger bodies clear at tau = 90; a sweep tunes it).
-    close_q_clearance: float = 0.00214
+    close_q_clearance: float = 0.006  # working base: press = k_contact * clearance
 
     # -- contact/collision parameters -----------------------------------------
     finger_friction: float = 1.5  # slide friction of pads/fingers vs the cube
+    # Pad half-width along the cube face (the pad box's z half-size). The URDF
+    # ships 9.5 mm (19 mm pads), which grips the side faces on a 7 mm edge
+    # strip at offset_y = 31 mm — a +-6 mm cube drift (the holder's lift
+    # ratchet) plus yaw jitter eats the strip and the pads slip off (~1.6% of
+    # episodes). 17.5 mm half-width (35 mm pads) gives a ~15 mm strip and a
+    # ~20 mm drift tolerance. Bigger collision, honest contact, visual mesh
+    # untouched.
+    pad_face_half: float = 0.0175
     # pad/finger-cubelet contact stiffness: MuJoCo averages the two geoms'
     # solref into the contact (equal priority, solmix 1), so the finger-class
     # geoms must carry the same short time constant as the upgraded cubelets —
@@ -102,7 +119,11 @@ class Scene2Config:
     # friction creeps under loads well below the cone limit with the default
     # ratio 1 (the cube slides down the pads at ~10 mm/s under a 15 N
     # friction capacity); 10+ makes the friction constraints effectively stick
-    solver_impratio: float = 10.0
+    # 25: the regularized friction creeps under a below-limit load at a rate
+    # ~1/impratio; at the default-derived 10 the cube slid ~11 mm down the
+    # receiver's grip over the 6 s lift+settle (z_off gate), at 25 the same
+    # hold keeps the creep inside the +-10 mm gate.
+    solver_impratio: float = 25.0
     cubelet_condim: int = 3  # the cube asset ships frictionless (condim=1)
     cubelet_friction: float = 1.0
     # pad-cubelet contact stiffness: MuJoCo soft contacts scale stiffness with
@@ -143,9 +164,14 @@ class Scene2Config:
     # x), so the grasp quality is unchanged; the receiver tilt costs IK
     # reach margin, hence 80, not less.
     receiver_tilt_rad: float | None = None
-    grasp_offset_y: float = 0.031  # site y at grasp (pads overlap the side faces)
+    grasp_offset_y: float = 0.024  # site offset at grasp (13 mm face strips)
     approach_depth: float = 0.02  # pre-grasp back-off along the finger direction
     lift_height: float = 0.05
+    # lift granularity: joint-space interpolation between far-apart IK
+    # waypoints arcs the TCP toward the arm's base mid-segment, and the pads'
+    # friction ratchets the cube along with it (the receiver dragged its cube
+    # +60 mm over a 3-segment 30 mm lift). Short segments keep every arc small.
+    lift_segments: int = 6
     home_offset_y: float = 0.13  # site y of the home pose (parked clear of the lift corridor)
     home_lift_z: float = 0.03  # home floats this far above the cube centre height
     cube_jitter_xy: float = 0.005  # reset jitter: +-5 mm xy
@@ -164,7 +190,10 @@ class Scene2Config:
     dur_lift: float = 2.0
     dur_receiver_pregrasp: float = 2.0
     dur_release: float = 1.6
-    dur_settle: float = 2.0
+    # 6 s: the cube's yaw/tilt rocking in the off-centre grip decays with a
+    # time constant of a few seconds; at 4 s ~1% of episodes still exceeded
+    # the wspeed gate (0.3 rad/s) at the final measurement.
+    dur_settle: float = 6.0
 
     # -- E0 success/failure gates ----------------------------------------------
     drop_z_margin: float = 0.012  # cube centre below nominal-0.012 => dropped
@@ -194,3 +223,7 @@ class Scene2Config:
         if side == "right" and self.receiver_tilt_rad is not None:
             return self.receiver_tilt_rad
         return self.grasp_tilt_rad
+
+    def azimuth_rad(self, side: str) -> float:
+        """Approach azimuth of one arm in radians (see `left_azimuth_deg`)."""
+        return math.radians(self.left_azimuth_deg if side == "left" else self.right_azimuth_deg)

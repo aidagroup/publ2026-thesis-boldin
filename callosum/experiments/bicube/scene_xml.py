@@ -102,32 +102,63 @@ def _set_pos_quat(
     el.set("quat", _fmt_seq(quat))
 
 
-def _grasp_base_quat(side: str, tilt_rad: float) -> tuple[float, float, float, float]:
-    """Grasp orientation of the EE site (w, x, y, z) before cube yaw is applied.
-
-    Both arms grasp the cube's +-x faces, so the jaw closing direction (site x)
-    stays along world x and the hand is pitched down by ``tilt_rad`` about it
-    (fingers descend diagonally onto the faces — the posture the reach probe
-    found feasible for this arm; the autumn holder used ~70-80 degrees too).
-    The left arm's base is yawed by pi, so its frame needs an extra pi yaw.
-    """
-    yaw = math.pi if side == "left" else 0.0
-    if side not in SIDES:
-        raise ValueError(f"side must be one of {SIDES}, got {side!r}")
-    quat = logic.quat_multiply(
-        logic.quat_about_axis("z", yaw), logic.quat_about_axis("x", tilt_rad)
+def _mat_to_quat(m: np.ndarray) -> tuple[float, float, float, float]:
+    """Rotation matrix (columns = site axes) to a (w, x, y, z) quaternion."""
+    tr = float(m[0, 0] + m[1, 1] + m[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        return (
+            0.25 * s,
+            (m[2, 1] - m[1, 2]) / s,
+            (m[0, 2] - m[2, 0]) / s,
+            (m[1, 0] - m[0, 1]) / s,
+        )
+    if m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
+        return (
+            (m[2, 1] - m[1, 2]) / s,
+            0.25 * s,
+            (m[0, 1] + m[1, 0]) / s,
+            (m[0, 2] + m[2, 0]) / s,
+        )
+    if m[1, 1] > m[2, 2]:
+        s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
+        return (
+            (m[0, 2] - m[2, 0]) / s,
+            (m[0, 1] + m[1, 0]) / s,
+            0.25 * s,
+            (m[1, 2] + m[2, 1]) / s,
+        )
+    s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
+    return (
+        (m[1, 0] - m[0, 1]) / s,
+        (m[0, 2] + m[2, 0]) / s,
+        (m[1, 2] + m[2, 1]) / s,
+        0.25 * s,
     )
-    return tuple(float(v) for v in quat)
 
 
-def grasp_quat_world(side: str, yaw_rad: float, tilt_rad: float) -> np.ndarray:
+def grasp_quat_world(side: str, yaw_rad: float, tilt_rad: float, azimuth_rad: float) -> np.ndarray:
     """World-frame EE orientation for grasping a cube yawed by ``yaw_rad``.
 
-    ``tilt_rad`` is the hand pitch about world x (fingers descend at this
-    angle); pass ``cfg.grasp_tilt_rad`` so the oracle and the probe agree.
+    ``azimuth_rad`` is the world yaw of the arm's base position from the cube
+    centre: the site leans toward the arm's own base (its +y axis picks up
+    ``cos(tilt)`` along the base direction and ``sin(tilt)`` up), while the
+    jaw closing axis stays horizontal, perpendicular to the base direction.
+    ``tilt_rad`` is the hand pitch about that jaw axis (fingers descend at
+    this angle); pass ``cfg.grasp_tilt_rad`` / ``cfg.tilt_for(side)`` and
+    ``cfg.azimuth_rad(side)`` so the oracle and the probes agree.
     """
-    base = _grasp_base_quat(side, tilt_rad)
-    return logic.quat_multiply(logic.quat_about_axis("z", yaw_rad), np.asarray(base))
+    if side not in SIDES:
+        raise ValueError(f"side must be one of {SIDES}, got {side!r}")
+    base_dir = np.array([math.cos(azimuth_rad), math.sin(azimuth_rad), 0.0])
+    x_site = np.array(
+        [math.cos(azimuth_rad - math.pi / 2.0), math.sin(azimuth_rad - math.pi / 2.0), 0.0]
+    )
+    y_site = math.cos(tilt_rad) * base_dir + np.array([0.0, 0.0, math.sin(tilt_rad)])
+    z_site = np.cross(x_site, y_site)
+    quat = np.asarray(_mat_to_quat(np.column_stack([x_site, y_site, z_site])), dtype=float)
+    return logic.quat_multiply(logic.quat_about_axis("z", yaw_rad), quat)
 
 
 def _transform_arm(
@@ -183,6 +214,14 @@ def _transform_arm(
         geom.set("conaffinity", str(finger_conaffinity if is_finger else struct_conaffinity))
         geom.set("rgba", tint)
         if is_finger:
+            if name.endswith("pad"):
+                # widen the pad along the face (the box's z half-size): a wider
+                # pad tolerates cube drift on the edge-strip grip (see
+                # scene_config.pad_face_half). The pad height stays stock:
+                # taller pads reach the tabletop at band -12 and jam the jaws.
+                size = [float(v) for v in geom.get("size").split()]
+                size[2] = cfg.pad_face_half
+                geom.set("size", " ".join(f"{v:g}" for v in size))
             geom.set("friction", f"{_fmt(cfg.finger_friction)} 0.005 0.0001")
             # Contact stiffness: MuJoCo averages solref across the contact
             # pair, so the finger geoms must be stiff themselves or they
@@ -368,18 +407,31 @@ def build_scene_xml(cfg: Scene2Config, urdf_mjcf: str | ET.Element) -> str:
         },
     )
 
-    # Arms: left base at y = -d yawed by pi (facing +y), right base at y = +d
-    # facing -y; both bolted to the tabletop (fixed mount bodies).
+    # Arms: each base sits at its approach azimuth from the cube centre with
+    # the mount yawed so the arm faces the centre (mount yaw = azimuth - 90
+    # deg: the arm's forward direction at yaw 0 is -y, i.e. azimuth 270 deg).
+    # Both bolted to the tabletop (fixed mount bodies).
     equality = ET.SubElement(root, "equality")
     actuator = ET.SubElement(root, "actuator")
-    for side, sign in (("left", -1.0), ("right", 1.0)):
+    for side in SIDES:
         fragment = _transform_arm(urdf_mjcf, cfg, side)
         body = fragment["body"]
         body.set("name", f"{side}_base_link")
+        alpha = cfg.azimuth_rad(side)
+        mount_yaw = alpha - math.pi / 2.0
         _set_pos_quat(
             body,
-            (0.0, sign * cfg.arm_dist, cfg.arm_base_z),
-            (0.0, 0.0, 0.0, 1.0) if side == "left" else (1.0, 0.0, 0.0, 0.0),
+            (
+                cfg.arm_dist * math.cos(alpha),
+                cfg.arm_dist * math.sin(alpha),
+                cfg.arm_base_z,
+            ),
+            (
+                math.cos(mount_yaw / 2.0),
+                0.0,
+                0.0,
+                math.sin(mount_yaw / 2.0),
+            ),
         )
         world.append(body)
         if side == "left":
