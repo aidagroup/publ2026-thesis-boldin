@@ -73,8 +73,10 @@ def main() -> int:
         return cam
 
     cams = {
-        "side": camera(azimuth=150.0, elevation=-12.0, distance=0.72),
-        "top": camera(azimuth=90.0, elevation=-68.0, distance=0.62),
+        # overhead views are blocked by the wrist plates standing ~200 mm above
+        # the TCPs: use two side three-quarter views instead
+        "side": camera(azimuth=150.0, elevation=-18.0, distance=0.5),
+        "front": camera(azimuth=30.0, elevation=-28.0, distance=0.55),
     }
 
     args.out.mkdir(parents=True, exist_ok=True)
