@@ -53,20 +53,32 @@ scripts/ops/pod_job.sh wait-file /root/gpu_toss_phys_grid.log --pattern GPU_PHYS
 `finished`). Никаких `sleep`-циклов и ручных опросов: `wait` сам переподключается при обрывах
 SSH, состояние и логи лежат на volume. Для коротких проверок — `status`/`logs` (один SSH).
 
-## Universal test runner (pod pytest, streamed)
+## Universal runner: tests and probes on the pod (streamed, no polling)
 
-`scripts/ops/pod_pytest.sh` runs the test suite on the pod from the **local HEAD** and
-streams the output live — no polling, no `sleep`:
+`scripts/ops/pod_run.sh` runs **anything** on the pod from the local HEAD and streams
+the output live; it pushes the branch, checks the commit out as an isolated git
+worktree (`/workspace/callosum-test`, so a running session's tree is never touched),
+copies local probe files, starts a pod job and blocks on `pod_job.sh wait --follow`.
+The script's exit code is the command's real exit code (a log marker is used because
+the pod job watchdog cannot capture a detached process' code).
+
+```bash
+scripts/ops/pod_run.sh -- python -c "import mujoco; print(mujoco.__version__)"
+scripts/ops/pod_run.sh --egl -- python scripts/experiments/bicube/smoke_e1.py --episodes 4
+scripts/ops/pod_run.sh --script /tmp/probe.py -- --diag /tmp/out      # local probe
+scripts/ops/pod_run.sh --file /tmp/data.json -- python -c "print(open('data.json').read())"
+scripts/ops/pod_run.sh --commit HEAD~1 -- python -m pytest tests/experiments/bicube -q
+```
+
+Options: `--commit`, `--dir`, `--job`, `--python`, `--script`, `--file`, `--env`,
+`--egl`, `--no-push`, `--no-wait`, `--status NAME`; everything after `--` goes to the
+remote command or probe script.
+
+`scripts/ops/pod_pytest.sh` is the pytest shortcut on top of it:
 
 ```bash
 scripts/ops/pod_pytest.sh                              # whole suite
 scripts/ops/pod_pytest.sh tests/experiments/bicube     # one directory
-scripts/ops/pod_pytest.sh --egl tests/experiments/bicube   # MUJOCO_GL=egl
-scripts/ops/pod_pytest.sh --commit HEAD~1 -- tests -q  # an older commit
+scripts/ops/pod_pytest.sh --egl tests/experiments/bicube
+scripts/ops/pod_pytest.sh --commit HEAD~1 -- tests -q
 ```
-
-It pushes the local branch, checks the commit out on the pod as an isolated git
-worktree (`/workspace/callosum-test`, so a running session's tree is never touched),
-starts pytest as a pod job and blocks on `pod_job.sh wait --follow`; the script's exit
-code is pytest's. Options: `--commit`, `--dir`, `--job`, `--python`, `--egl`,
-`--no-push`, `--no-wait`; everything after `--` is passed to pytest verbatim.
