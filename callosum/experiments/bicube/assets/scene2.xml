@@ -35,8 +35,8 @@
   <worldbody>
     <light pos="0 0 0.9" dir="0 0 -1" castshadow="false" />
     <light pos="0.5 -0.5 0.7" dir="-0.5 0.5 -1" castshadow="false" />
-    <geom name="table" type="box" size="0.25 0.5 0.025" pos="0 0 0.025" rgba="0.35 0.32 0.30 1" contype="32" conaffinity="31" />
-    <geom name="stand" type="box" size="0.032 0.032 0.045" pos="0 0 0.095" rgba="0.55 0.55 0.55 1" contype="32" conaffinity="31" />
+    <geom name="table" type="box" size="0.25 0.5 0.025" pos="0 0 0.025" rgba="0.33 0.30 0.27 1" contype="32" conaffinity="31" />
+    <geom name="stand" type="box" size="0.032 0.032 0.045" pos="0 0 0.095" rgba="0.58 0.61 0.66 1" contype="32" conaffinity="31" />
     <body name="left_base_link" pos="-5.14351656e-17 -0.28 0.05" quat="6.123234e-17 0 0 1">
       <geom quat="1 0 0 0" type="mesh" rgba="0.55 0.75 0.55 1" mesh="base_link" name="left_base_link" contype="1" conaffinity="58" group="3" />
       <body name="left_link1_1" pos="-9.9e-05 -0.007243 0.027983">
@@ -65,7 +65,7 @@
                   <geom name="left_clamp_1_pad" size="0.003 0.01245 0.0175" pos="0.055572 0.100754 0.185971" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="left_clamp_1_finger" size="0.0069 0.02475 0.02225" pos="0.061172 0.137954 0.186221" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="0.052572 0.100704 0.185971" />
-                  <geom name="left_visual_clamp_1" type="mesh" mesh="visual_clamp_1" pos="0.045072 0.340704 0.033971" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+                  <geom name="left_visual_clamp_1" type="mesh" mesh="visual_clamp_1" pos="0.045072 0.340704 0.033971" group="2" contype="0" conaffinity="0" rgba="0.80 0.92 0.24 1" />
                 </body>
                 <body name="left_clamp_2" pos="0.072828 -0.222278 -0.183875">
                   <inertial pos="-0.0800042 0.14701 0.185068" quat="0.661192 0.745779 0.0661413 -0.0475857" mass="0.153812" diaginertia="8.63574e-05 7.31474e-05 4.04952e-05" />
@@ -73,20 +73,20 @@
                   <geom name="left_clamp_2_pad" size="0.003 0.01245 0.0175" pos="-0.07539 0.102955 0.183809" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="left_clamp_2_finger" size="0.007 0.02475 0.02275" pos="-0.08139 0.140155 0.183559" type="box" rgba="0.55 0.75 0.55 1" contype="4" conaffinity="50" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="-0.07239 0.102905 0.183809" />
-                  <geom name="left_visual_clamp_2" type="mesh" mesh="visual_clamp_2" pos="-0.07989 0.342905 0.031809" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+                  <geom name="left_visual_clamp_2" type="mesh" mesh="visual_clamp_2" pos="-0.07989 0.342905 0.031809" group="2" contype="0" conaffinity="0" rgba="0.58 0.76 0.16 1" />
                 </body>
-                <geom name="left_visual_link5_1" type="mesh" mesh="visual_link5_1" pos="-0.007062 0.120627 -0.152066" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+                <geom name="left_visual_link5_1" type="mesh" mesh="visual_link5_1" pos="-0.007062 0.120627 -0.152066" group="2" contype="0" conaffinity="0" rgba="0.13 0.47 0.33 1" />
                 <site name="left_ee" pos="0.000438 -0.119373 -6.6e-05" quat="1 0 0 0" size="0.005" rgba="0 1 0 0.5" />
               </body>
-              <geom name="left_visual_link4_1" type="mesh" mesh="visual_link4_1" pos="-0.024382 0.060582 -0.152897" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+              <geom name="left_visual_link4_1" type="mesh" mesh="visual_link4_1" pos="-0.024382 0.060582 -0.152897" group="2" contype="0" conaffinity="0" rgba="0.38 0.74 0.45 1" />
             </body>
-            <geom name="left_visual_link3_1" type="mesh" mesh="visual_link3_1" pos="-0.022302 -0.073879 -0.148777" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+            <geom name="left_visual_link3_1" type="mesh" mesh="visual_link3_1" pos="-0.022302 -0.073879 -0.148777" group="2" contype="0" conaffinity="0" rgba="0.14 0.40 0.22 1" />
           </body>
-          <geom name="left_visual_link2_1" type="mesh" mesh="visual_link2_1" pos="-0.020792 0.038556 -0.11936" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+          <geom name="left_visual_link2_1" type="mesh" mesh="visual_link2_1" pos="-0.020792 0.038556 -0.11936" group="2" contype="0" conaffinity="0" rgba="0.31 0.66 0.37 1" />
         </body>
-        <geom name="left_visual_link1_1" type="mesh" mesh="visual_link1_1" pos="9.9e-05 0.007243 -0.027983" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+        <geom name="left_visual_link1_1" type="mesh" mesh="visual_link1_1" pos="9.9e-05 0.007243 -0.027983" group="2" contype="0" conaffinity="0" rgba="0.17 0.48 0.26 1" />
       </body>
-      <geom name="left_visual_base_link" type="mesh" mesh="visual_base_link" pos="0 0 0" group="2" contype="0" conaffinity="0" rgba="0.55 0.75 0.55 1" />
+      <geom name="left_visual_base_link" type="mesh" mesh="visual_base_link" pos="0 0 0" group="2" contype="0" conaffinity="0" rgba="0.09 0.23 0.13 1" />
     </body>
     <body name="right_base_link" pos="1.71450552e-17 0.28 0.05" quat="1 0 0 0">
       <geom quat="1 0 0 0" type="mesh" rgba="0.55 0.65 0.85 1" mesh="base_link" name="right_base_link" contype="2" conaffinity="53" group="3" />
@@ -116,7 +116,7 @@
                   <geom name="right_clamp_1_pad" size="0.003 0.01245 0.0175" pos="0.055572 0.100754 0.185971" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="right_clamp_1_finger" size="0.0069 0.02475 0.02225" pos="0.061172 0.137954 0.186221" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="0.052572 0.100704 0.185971" />
-                  <geom name="right_visual_clamp_1" type="mesh" mesh="visual_clamp_1" pos="0.045072 0.340704 0.033971" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+                  <geom name="right_visual_clamp_1" type="mesh" mesh="visual_clamp_1" pos="0.045072 0.340704 0.033971" group="2" contype="0" conaffinity="0" rgba="0.20 0.80 0.92 1" />
                 </body>
                 <body name="right_clamp_2" pos="0.072828 -0.222278 -0.183875">
                   <inertial pos="-0.0800042 0.14701 0.185068" quat="0.661192 0.745779 0.0661413 -0.0475857" mass="0.153812" diaginertia="8.63574e-05 7.31474e-05 4.04952e-05" />
@@ -124,20 +124,20 @@
                   <geom name="right_clamp_2_pad" size="0.003 0.01245 0.0175" pos="-0.07539 0.102955 0.183809" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <geom name="right_clamp_2_finger" size="0.007 0.02475 0.02275" pos="-0.08139 0.140155 0.183559" type="box" rgba="0.55 0.65 0.85 1" contype="8" conaffinity="49" group="3" friction="3 0.005 0.0001" solref="0.004 1" solimp="0.95 0.999 0.0003" />
                   <frame pos="-0.07239 0.102905 0.183809" />
-                  <geom name="right_visual_clamp_2" type="mesh" mesh="visual_clamp_2" pos="-0.07989 0.342905 0.031809" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+                  <geom name="right_visual_clamp_2" type="mesh" mesh="visual_clamp_2" pos="-0.07989 0.342905 0.031809" group="2" contype="0" conaffinity="0" rgba="0.16 0.62 0.78 1" />
                 </body>
-                <geom name="right_visual_link5_1" type="mesh" mesh="visual_link5_1" pos="-0.007062 0.120627 -0.152066" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+                <geom name="right_visual_link5_1" type="mesh" mesh="visual_link5_1" pos="-0.007062 0.120627 -0.152066" group="2" contype="0" conaffinity="0" rgba="0.16 0.33 0.66 1" />
                 <site name="right_ee" pos="0.000438 -0.119373 -6.6e-05" quat="1 0 0 0" size="0.005" rgba="0 1 0 0.5" />
               </body>
-              <geom name="right_visual_link4_1" type="mesh" mesh="visual_link4_1" pos="-0.024382 0.060582 -0.152897" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+              <geom name="right_visual_link4_1" type="mesh" mesh="visual_link4_1" pos="-0.024382 0.060582 -0.152897" group="2" contype="0" conaffinity="0" rgba="0.42 0.57 0.88 1" />
             </body>
-            <geom name="right_visual_link3_1" type="mesh" mesh="visual_link3_1" pos="-0.022302 -0.073879 -0.148777" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+            <geom name="right_visual_link3_1" type="mesh" mesh="visual_link3_1" pos="-0.022302 -0.073879 -0.148777" group="2" contype="0" conaffinity="0" rgba="0.15 0.23 0.50 1" />
           </body>
-          <geom name="right_visual_link2_1" type="mesh" mesh="visual_link2_1" pos="-0.020792 0.038556 -0.11936" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+          <geom name="right_visual_link2_1" type="mesh" mesh="visual_link2_1" pos="-0.020792 0.038556 -0.11936" group="2" contype="0" conaffinity="0" rgba="0.34 0.47 0.82 1" />
         </body>
-        <geom name="right_visual_link1_1" type="mesh" mesh="visual_link1_1" pos="9.9e-05 0.007243 -0.027983" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+        <geom name="right_visual_link1_1" type="mesh" mesh="visual_link1_1" pos="9.9e-05 0.007243 -0.027983" group="2" contype="0" conaffinity="0" rgba="0.20 0.30 0.62 1" />
       </body>
-      <geom name="right_visual_base_link" type="mesh" mesh="visual_base_link" pos="0 0 0" group="2" contype="0" conaffinity="0" rgba="0.55 0.65 0.85 1" />
+      <geom name="right_visual_base_link" type="mesh" mesh="visual_base_link" pos="0 0 0" group="2" contype="0" conaffinity="0" rgba="0.10 0.13 0.28 1" />
     </body>
     <body name="cube_root">
       <freejoint name="root" />

@@ -102,6 +102,40 @@ def test_stand_brings_the_cube_to_shoulder_height(root) -> None:
     assert int(stand.get("conaffinity")) == arm_bits | CONT_CUBE
 
 
+def test_visual_parts_have_distinct_colours(root) -> None:
+    """Every link of both arms carries its own colour; the sides differ.
+
+    The demo must read at a glance: the holder (green family) and the receiver
+    (blue family) are told apart by hue, their links by shade, and the clamp
+    fingers by a bright accent. A rebuild that drops `_LINK_RGBA` would tint
+    every link of one arm identically, which this catches.
+    """
+    rgba_by_side: dict[str, dict[str, str]] = {}
+    for side in ("left", "right"):
+        colours = {}
+        for link in VISUAL_LINKS:
+            geom = root.find(f"worldbody//geom[@name='{side}_visual_{link}']")
+            assert geom is not None, f"missing visual geom {side}_visual_{link}"
+            rgba = geom.get("rgba")
+            assert rgba is not None and rgba.endswith(" 1"), geom.get("name")
+            colours[link] = rgba
+        # 8 parts of one arm, 8 different shades
+        assert len(set(colours.values())) == len(VISUAL_LINKS)
+        # the clamp fingers are the bright accent: higher value than the links
+        assert max(_value(colours["clamp_1"])) > max(
+            _value(v) for k, v in colours.items() if not k.startswith("clamp")
+        )
+        rgba_by_side[side] = colours
+    # the same part of the two arms must have a different colour (green vs blue)
+    for link in VISUAL_LINKS:
+        assert rgba_by_side["left"][link] != rgba_by_side["right"][link]
+
+
+def _value(rgba: str) -> tuple[float, float, float]:
+    r, g, b = (float(v) for v in rgba.split()[:3])
+    return (r, g, b)
+
+
 def test_visual_geoms_are_render_only(root) -> None:
     """Full-resolution visual meshes: one per link per arm, group 2, no collision."""
     visual_geoms = {

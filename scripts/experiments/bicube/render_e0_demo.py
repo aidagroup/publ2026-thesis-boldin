@@ -128,7 +128,7 @@ def _cameras(mujoco, model) -> dict:
             mujoco, model, azimuth=135.0, elevation=-6.0, distance=0.30, lookat_z=lookat_z
         ),
         "top": _camera(
-            mujoco, model, azimuth=90.0, elevation=-60.0, distance=0.55, lookat_z=lookat_z
+            mujoco, model, azimuth=180.0, elevation=-35.0, distance=0.80, lookat_z=lookat_z
         ),
     }
 

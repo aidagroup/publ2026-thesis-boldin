@@ -13,6 +13,8 @@ transforms that intermediate MJCF text into the final scene:
 - the URDF `<visual>` meshes (dropped by `mujoco.MjSpec` 4.0.1) are re-attached
   from the original URDF by `parse_urdf_visuals` as render-only geoms: one
   `{side}_visual_{link}` mesh geom per link on group 2 (visible by default),
+  tinted per link (`_LINK_RGBA`: green family for the holder, blue for the
+  receiver, bright jaws, distinct shades per link),
   `contype=conaffinity=0`, so they never enter the contact map. The collision
   geoms stay in the model but move to group 3 (hidden by MuJoCo's default
   `geomgroup=[1,1,1,0,0,0]`), so a viewer/render shows the real hand instead of
@@ -97,6 +99,35 @@ _SIDE_CONTACT: dict[str, tuple[int, int, int, int, str]] = {
         "0.55 0.65 0.85 1",
     ),
 }
+
+
+# Render colour scheme (visual geoms only, physics untouched): each arm gets
+# its own hue family and every link a distinct shade so the parts read apart in
+# the demo; the two clamp fingers get a bright accent that marks the gripper.
+_LINK_RGBA: dict[str, dict[str, str]] = {
+    "left": {  # holder: green family, yellow-green jaws
+        "base_link": "0.09 0.23 0.13 1",
+        "link1_1": "0.17 0.48 0.26 1",
+        "link2_1": "0.31 0.66 0.37 1",
+        "link3_1": "0.14 0.40 0.22 1",
+        "link4_1": "0.38 0.74 0.45 1",
+        "link5_1": "0.13 0.47 0.33 1",
+        "clamp_1": "0.80 0.92 0.24 1",
+        "clamp_2": "0.58 0.76 0.16 1",
+    },
+    "right": {  # receiver: blue family, cyan jaws
+        "base_link": "0.10 0.13 0.28 1",
+        "link1_1": "0.20 0.30 0.62 1",
+        "link2_1": "0.34 0.47 0.82 1",
+        "link3_1": "0.15 0.23 0.50 1",
+        "link4_1": "0.42 0.57 0.88 1",
+        "link5_1": "0.16 0.33 0.66 1",
+        "clamp_1": "0.20 0.80 0.92 1",
+        "clamp_2": "0.16 0.62 0.78 1",
+    },
+}
+_TABLE_RGBA = "0.33 0.30 0.27 1"  # warm mid tabletop
+_STAND_RGBA = "0.58 0.61 0.66 1"  # mid steel cube stand
 
 
 def default_scene_path() -> pathlib.Path:
@@ -332,7 +363,7 @@ def _transform_arm(
                 "group": "2",
                 "contype": "0",
                 "conaffinity": "0",
-                "rgba": tint,
+                "rgba": _LINK_RGBA[side].get(link, tint),
             },
         )
         visual_meshes.append(
@@ -541,7 +572,7 @@ def build_scene_xml(
             "type": "box",
             "size": _fmt_seq(np.asarray(cfg.table_half, dtype=float)),
             "pos": f"0 0 {_fmt(cfg.table_half[2])}",
-            "rgba": "0.35 0.32 0.30 1",
+            "rgba": _TABLE_RGBA,
             "contype": str(CONT_WORLD),
             "conaffinity": str(
                 CONT_LEFT_ARM | CONT_RIGHT_ARM | CONT_LEFT_FINGER | CONT_RIGHT_FINGER | CONT_CUBE
@@ -560,7 +591,7 @@ def build_scene_xml(
             "type": "box",
             "size": _fmt_seq((cfg.stand_half_xy, cfg.stand_half_xy, cfg.stand_height / 2.0)),
             "pos": f"0 0 {_fmt(cfg.table_top_z + cfg.stand_height / 2.0)}",
-            "rgba": "0.55 0.55 0.55 1",
+            "rgba": _STAND_RGBA,
             "contype": str(CONT_WORLD),
             "conaffinity": str(
                 CONT_LEFT_ARM | CONT_RIGHT_ARM | CONT_LEFT_FINGER | CONT_RIGHT_FINGER | CONT_CUBE
