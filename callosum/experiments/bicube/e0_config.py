@@ -1,4 +1,4 @@
-"""Shared E0 v2 configuration, CLI overrides and disposable scene rebuilds.
+"""Shared E0 v3 configuration, CLI overrides and disposable scene rebuilds.
 
 Every E0 script (`smoke_e0`, `diag_e0`, `probe_reach2`, `run_e0_gate`,
 `render_e0_demo`) starts from the same gate-physics defaults: `E0_CFG` is
@@ -25,12 +25,12 @@ from collections.abc import Iterator
 from callosum.experiments.bicube.scene_config import Scene2Config
 from callosum.experiments.bicube.scene_xml import build_scene_xml, default_scene_path
 
-# The gate-physics E0 v2 configuration: the committed scene is baked from it.
+# The gate-physics E0 v3 configuration: the committed scene is baked from it.
 E0_CFG = Scene2Config()
 
 
 def e0_config(**overrides: object) -> Scene2Config:
-    """E0 v2 configuration, optionally with dataclass field overrides."""
+    """E0 v3 configuration, optionally with dataclass field overrides."""
     return Scene2Config(**overrides) if overrides else E0_CFG
 
 

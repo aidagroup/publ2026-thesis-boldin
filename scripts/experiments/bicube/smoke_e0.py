@@ -1,11 +1,14 @@
-"""E0 v2 smoke probe: run N full oracle episodes on CPU, one env (pod/local sanity).
+"""E0 v3 smoke probe: run N full oracle episodes on CPU, one env (pod/local sanity).
 
-Each episode resets with a fresh seed, builds the oracle plan from the actual
-(jittered) cube pose and executes it on the gate-physics scene. Prints the
-per-episode outcome, the simultaneous-hold telemetry (already required by the
-E0 v2 contract: both pad pairs on the cube for >= `joint_hold_min_ticks` ticks)
-and the gripper state of both hands at the end. Exit code 0 only when every
-episode succeeded; the 256-episode gate is `run_e0_gate.py`.
+E0 v3 is the real hand-to-hand transfer: the holder takes the cube off the stand,
+lifts it by `cfg.lift_height`, the receiver takes it in the air, the holder
+releases and retreats, and the receiver lowers the cube back onto the stand and
+lets go. Each episode resets with a fresh seed, builds the oracle plan from the
+actual (jittered) cube pose and executes it on the gate-physics scene. Prints the
+per-episode outcome, the simultaneous-hold telemetry (required by the final gate:
+both pad pairs on the cube for >= `joint_hold_min_ticks` ticks) and the gripper
+state of both hands at the end. Exit code 0 only when every episode succeeded;
+the 256-episode gate is `run_e0_gate.py`.
 
 Run from the repo root (pod: the project venv has mujoco; macOS: use the
 one-off command in the README):
@@ -77,7 +80,7 @@ def main() -> int:
     print(
         f"episodes={args.episodes} success={successes}/{args.episodes} rate={rate:.2f} "
         f"plan={plan_s:.1f}s sim={sim_total:.1f}s wall={elapsed:.1f}s "
-        f"(G2 >= 0.99 on 256 seeds runs on the pod via run_e0_gate.py)"
+        f"(the E0 gate >= 0.99 on 256 seeds runs on the pod via run_e0_gate.py)"
     )
     if successes == args.episodes and args.episodes > 0:
         print("E0 SMOKE PASS")

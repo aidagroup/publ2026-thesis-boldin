@@ -1,4 +1,4 @@
-"""Two-arm bicube environment over the assembled scene MJCF (E0 v2 harness).
+"""Two-arm bicube environment over the assembled scene MJCF (E0 v3 harness).
 
 `TwoArmCubeEnv` compiles the committed `assets/scene2.xml`, resets both arms to
 their home poses and the (jittered) cube onto its stand, then executes an
@@ -11,12 +11,12 @@ is identical to the previous one (position + quaternion + gripper) is not
 re-solved: the arm holds its current joints, which is what keeps a parked arm
 perfectly still through the other arm's descend/squeeze/hold phases.
 
-E0 v2 accounting: after every control tick the env counts the pads that press a
+E0 v3 accounting: after every control tick the env counts the pads that press a
 cubelet with at least `cfg.grip_contact_min_force` (6D contact force from
 `mj_contactForce`), accumulates `joint_hold_ticks` while BOTH pad pairs press
 the cube, and polices the latched grips (`grip_lost_<side>` after a short grace
 while a latched arm has no proper two-pad grip). Phase-end checks and the final
-success gates implement the E0 v2 contract (`oracle.py`).
+success gates implement the E0 v3 contract (`oracle.py`).
 
 mujoco is imported lazily inside `__init__` so that the module (and the pure
 oracle/logic tests) stay importable in CI, which installs only the dev extra.
@@ -81,7 +81,7 @@ class EpisodeResult:
     max_cubelet_wspeed: float
     weld_drift_mm: float
     violations: list[str]
-    # E0 v2 additions (defaulted so existing positional constructions keep working)
+    # E0 v3 additions (defaulted so existing positional constructions keep working)
     joint_hold_ticks: int = 0
     holder_pads_final: int = 0
     receiver_pads_final: int = 0
@@ -159,7 +159,7 @@ class TwoArmCubeEnv:
 
     # -- construction helpers --------------------------------------------------
 
-    # Generic folded-arm posture: the E0 v2 side grasp at shoulder height folds
+    # Generic folded-arm posture: the E0 v3 side grasp at shoulder height folds
     # the arm; this seed is a proven basin for the folded working range and is
     # only a fallback (the analytic seed and the warm/home seeds come first).
     _KEYFRAME_SEED = np.array([-0.055, -0.90, 1.20, -1.52, 0.045])
@@ -177,7 +177,7 @@ class TwoArmCubeEnv:
     def _seed_fallbacks(self, side: str, warm: np.ndarray) -> list[np.ndarray]:
         """Seed ladder for one IK solve: home, keyframe jitter, uniform draws.
 
-        E0 v2 works in folded side-grasp postures, so the ladder is warm (the
+        E0 v3 works in folded side-grasp postures, so the ladder is warm (the
         caller's current joints), home-biased and then broad: the analytic seed
         and the warm start are tried before these, and the budget is generous
         because the posture sits near a fold where random restarts rarely land
@@ -196,7 +196,7 @@ class TwoArmCubeEnv:
         """Solve the home pose of each arm once, with a generous seed budget.
 
         Home is the grasp pose raised by ``cfg.home_lift_z`` with the grasp
-        orientation (no wrist rotation anywhere in E0 v2), so the posture sits
+        orientation (no wrist rotation anywhere in E0 v3), so the posture sits
         close to the folded side grasp; the seed ladder has to be wide. The home
         solve is warm-chained from the grasp solve: the grasp pose is reachable
         (statically verified) and home is only 9 cm above it, so its joints are
@@ -570,10 +570,7 @@ class TwoArmCubeEnv:
             ):
                 return "joint_hold_failed"
         elif ph.check == oracle.CHECK_HOLDER_LIFTED:
-            if (
-                self.cube_center()[2] < nominal_z + 0.5 * lift
-                or self.pads_on_cube("left") < 2
-            ):
+            if self.cube_center()[2] < nominal_z + 0.5 * lift or self.pads_on_cube("left") < 2:
                 return "holder_lift_failed"
         elif ph.check == oracle.CHECK_HOLDER_RELEASED:
             if (
@@ -582,12 +579,11 @@ class TwoArmCubeEnv:
                 or self.cube_center()[2] < nominal_z + 0.5 * lift
             ):
                 return "holder_release_failed"
-        elif ph.check == oracle.CHECK_PLACED:
-            if (
-                abs(self.cube_center()[2] - nominal_z) > cfg.success_z_tol
-                or self.pads_on_cube("right") < 2
-            ):
-                return "place_failed"
+        elif ph.check == oracle.CHECK_PLACED and (
+            abs(self.cube_center()[2] - nominal_z) > cfg.success_z_tol
+            or self.pads_on_cube("right") < 2
+        ):
+            return "place_failed"
         return None
 
     def _finish(

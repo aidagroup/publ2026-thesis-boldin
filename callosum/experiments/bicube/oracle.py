@@ -155,13 +155,19 @@ def lift_series(grasp: ArmTarget, cfg: Scene2Config) -> list[ArmTarget]:
     ]
 
 
-def _retreat_series(grasp: ArmTarget, home: ArmTarget, cfg: Scene2Config) -> list[ArmTarget]:
-    """``cfg.descend_segments`` targets from the released grasp pose back up to home.
+def _retreat_series(
+    grasp: ArmTarget, home: ArmTarget, cfg: Scene2Config, n_seg: int | None = None
+) -> list[ArmTarget]:
+    """Targets from one pose to another in uniform vertical steps.
 
-    The inverse of :func:`descend_series` (uniform z steps, same xy and
-    orientation, open jaws); the last target is the home pose.
+    Used for the holder retreat (``cfg.descend_segments`` steps up to home) and
+    for the receiver lowering (``cfg.lift_segments`` steps down to the stand),
+    so the step count is explicit: the phase-end ``placed_on_stand`` check is
+    attached to the last step and must follow the lowering's own segment count.
+    xy, orientation and the jaw opening are copied from ``grasp``; the last
+    target is the home pose.
     """
-    n_seg = cfg.descend_segments
+    n_seg = cfg.descend_segments if n_seg is None else n_seg
     step = (float(home.pos[2]) - float(grasp.pos[2])) / n_seg
     return [
         ArmTarget(
@@ -213,7 +219,7 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
     holder_lifted_open = ArmTarget(holder_lift[-1].pos, holder_lift[-1].quat, cfg.gripper_open_q)
     holder_retreat = _retreat_series(holder_lifted_open, homes[HOLDER], cfg)
     receiver_descend = descend_series(homes[RECEIVER], receiver_grasp, cfg)
-    receiver_lower = _retreat_series(receiver_close, receiver_back, cfg)
+    receiver_lower = _retreat_series(receiver_close, receiver_back, cfg, cfg.lift_segments)
     n_lift = cfg.lift_segments
 
     def phase(
@@ -237,9 +243,7 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
         check = CHECK_HOLDER_LIFTED if i == n_lift else None
         phases.append(phase(f"A3_holder_lift_{i}", tgt, homes[RECEIVER], cfg.dur_lift_seg, check))
     for i, tgt in enumerate(receiver_descend, start=1):
-        phases.append(
-            phase(f"B1_receiver_descend_{i}", holder_lift[-1], tgt, cfg.dur_descend_seg)
-        )
+        phases.append(phase(f"B1_receiver_descend_{i}", holder_lift[-1], tgt, cfg.dur_descend_seg))
     phases.append(
         phase(
             "B2_receiver_squeeze",
@@ -272,9 +276,7 @@ def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
     for i, tgt in enumerate(receiver_lower, start=1):
         check = CHECK_PLACED if i == n_lift else None
         phases.append(phase(f"D1_receiver_lower_{i}", homes[HOLDER], tgt, cfg.dur_lift_seg, check))
-    phases.append(
-        phase("D2_receiver_release", homes[HOLDER], receiver_release, cfg.dur_release)
-    )
+    phases.append(phase("D2_receiver_release", homes[HOLDER], receiver_release, cfg.dur_release))
     phases.append(phase("D3_settle", homes[HOLDER], receiver_release, cfg.dur_settle))
     return phases
 

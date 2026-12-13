@@ -1,11 +1,13 @@
-"""Instrumented single-episode diagnostic for the E0 v2 joint hold and handover.
+"""Instrumented single-episode diagnostic for the E0 v3 hand-to-hand transfer.
 
 Runs full oracle episodes on the gate-physics scene and prints, per sampled
 control tick, the telemetry of BOTH grippers: jaw joint/actuator state, per-pad
 cube contacts (count, normal force, penetration, slip), the arm tracking error,
 the simultaneous-hold accounting (`joint_hold_ticks` / current streak) and the
 hand-to-hand clearances (pads, clamps, wrist plates). A phase-end snapshot is
-printed for every phase, so a failing check can be localised to a phase.
+printed for every phase, so a failing check can be localised to a phase; it
+names the holder/receiver pad counts and compares the telemetry joint-hold count
+with the env's own counter.
 
 The instrumentation wraps `env.run_episode` (it never re-implements the
 execution loop): `env._mj.mj_step` is sampled between physics steps,
@@ -27,7 +29,7 @@ import time
 
 import numpy as np
 
-from callosum.experiments.bicube import ik
+from callosum.experiments.bicube import ik, oracle
 from callosum.experiments.bicube.config import BiCubeConfig
 from callosum.experiments.bicube.e0_config import (
     add_scene_overrides,
@@ -49,8 +51,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--phases",
         type=str,
-        default="A2,B2,B3,C1,C2,D1,D2",
-        help="comma-separated phase-name prefixes whose ticks are printed",
+        default="A2,A3,B2,B3,C1,D1,D3",
+        help="comma-separated phase-name prefixes whose ticks are printed "
+        "(v3 transfer: A1/A2/A3 holder, B1/B2 receiver, B3 joint hold, "
+        "C1/C2 holder release+retreat, D1/D2/D3 receiver lower+release+settle)",
     )
     add_scene_overrides(parser)
     return parser.parse_args()
@@ -322,10 +326,12 @@ def run_instrumented(env, probes, plan, seed: int, args) -> object:
         pad_counts = {
             side: env.pads_on_cube(side, cfg.grip_contact_min_force) for side in ("left", "right")
         }
+        holder, receiver = oracle.HOLDER, oracle.RECEIVER
         print(
             f"== end {phase.name:>20}: check={phase.check or '-':>15} fail={fail!s:>24} "
-            f"pads L/R={pad_counts['left']}/{pad_counts['right']} "
-            f"hold={state['hold']} best_streak={state['best']} "
+            f"pads holder/receiver={pad_counts[holder]}/{pad_counts[receiver]} "
+            f"joint_hold_ticks telem/env={state['hold']}/{env._hold.joint_hold_ticks} "
+            f"best_streak={state['best']} "
             f"gap_pad={_fmt(gaps['pad'], 7)} gap_clamp={_fmt(gaps['clamp'], 9)} "
             f"cube_z={1000.0 * float(env.cube_center()[2]):.1f}mm"
         )
@@ -354,8 +360,6 @@ def model_timestep(env) -> float:
 
 def main() -> int:
     """Diagnose the requested episodes; always returns the env inspection result."""
-    from callosum.experiments.bicube import oracle
-
     args = parse_args()
     cfg = cfg_from_args(args)
     header = (
@@ -382,6 +386,7 @@ def main() -> int:
                 f"joint_hold_ticks={result.joint_hold_ticks} "
                 f"holder/receiver pads={result.holder_pads_final}/{result.receiver_pads_final} "
                 f"cube_z={1000.0 * float(result.cube_center[2]):.1f}mm "
+                f"nominal_z={1000.0 * cfg.cube_center_z:.1f}mm "
                 f"violations={result.violations}"
             )
     print(f"\nwall={time.perf_counter() - started:.1f}s")
