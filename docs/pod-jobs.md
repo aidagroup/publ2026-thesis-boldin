@@ -82,3 +82,24 @@ scripts/ops/pod_pytest.sh tests/experiments/bicube     # one directory
 scripts/ops/pod_pytest.sh --egl tests/experiments/bicube
 scripts/ops/pod_pytest.sh --commit HEAD~1 -- tests -q
 ```
+
+## Pod lifecycle from the dev machine (RunPod API)
+
+`scripts/ops/pod_ctl.py` controls the RunPod pod itself (the working REST base is
+`https://api.runpod.io/v2`; `rest.runpod.io` does not resolve here). The key is read
+from `$RUNPOD_API_KEY` or `~/.runpod_api_key` (mode 600) and never echoed;
+`POD_ID` defaults to the current A40 pod.
+
+```bash
+scripts/ops/pod_ctl.py status      # state, cost/hr, uptime, GPU, SSH endpoint
+scripts/ops/pod_ctl.py list        # all pods on the account
+scripts/ops/pod_ctl.py start       # start a stopped pod and wait for RUNNING
+scripts/ops/pod_ctl.py restart     # restart (kills running jobs; volume persists)
+scripts/ops/pod_ctl.py stop        # stop (billing stops; volume persists)
+scripts/ops/pod_ctl.py endpoint    # print "<host> <port>" for SSH
+scripts/ops/pod_ctl.py gpus        # GPU types and prices
+```
+
+The pod ID is `miu56crwst55ag` (name `pod_2026-12-12-migration`, EU-SE-1, A40 50 GB,
+$0.59/h); the SSH endpoint is printed by `status`/`endpoint` (the public port can
+change after a restart).
