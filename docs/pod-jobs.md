@@ -52,3 +52,21 @@ scripts/ops/pod_job.sh wait-file /root/gpu_toss_phys_grid.log --pattern GPU_PHYS
 `scripts/ops/pod_job.sh`: `start` → `wait`/`wait-file` (фоновый DSH job, уведомление по
 `finished`). Никаких `sleep`-циклов и ручных опросов: `wait` сам переподключается при обрывах
 SSH, состояние и логи лежат на volume. Для коротких проверок — `status`/`logs` (один SSH).
+
+## Universal test runner (pod pytest, streamed)
+
+`scripts/ops/pod_pytest.sh` runs the test suite on the pod from the **local HEAD** and
+streams the output live — no polling, no `sleep`:
+
+```bash
+scripts/ops/pod_pytest.sh                              # whole suite
+scripts/ops/pod_pytest.sh tests/experiments/bicube     # one directory
+scripts/ops/pod_pytest.sh --egl tests/experiments/bicube   # MUJOCO_GL=egl
+scripts/ops/pod_pytest.sh --commit HEAD~1 -- tests -q  # an older commit
+```
+
+It pushes the local branch, checks the commit out on the pod as an isolated git
+worktree (`/workspace/callosum-test`, so a running session's tree is never touched),
+starts pytest as a pod job and blocks on `pod_job.sh wait --follow`; the script's exit
+code is pytest's. Options: `--commit`, `--dir`, `--job`, `--python`, `--egl`,
+`--no-push`, `--no-wait`; everything after `--` is passed to pytest verbatim.
