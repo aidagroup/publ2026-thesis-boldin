@@ -50,6 +50,59 @@ from callosum.experiments.bicube.scene_xml import default_scene_path
 GRIP_LOST_GRACE_TICKS = 10
 
 
+def smoothstep(u: float) -> float:
+    """C1 easing of the unit interval (0 -> 0, 1 -> 1, zero end velocities)."""
+    u = min(1.0, max(0.0, u))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def boundary_velocities(
+    boundaries: list[np.ndarray], times: list[float], max_speed: float
+) -> list[np.ndarray]:
+    """Joint velocities at the phase boundaries for a C1 Hermite trajectory.
+
+    A boundary velocity is zero when either adjacent segment has (almost) no
+    displacement for that joint (a hold: arrive at rest / leave from rest) or
+    when the motion reverses direction there (corner). Otherwise it is the mean
+    of the two segment slopes, which makes the joint pass through the boundary
+    without a velocity jump (plain linear interpolation jumps 0 -> full speed at
+    every phase start, which is the jerk visible in the demo). The result is
+    clamped to ``max_speed`` per joint.
+    """
+    n = len(boundaries)
+    if len(times) != n:
+        raise ValueError("boundaries and times must have the same length")
+    velocities = [np.zeros_like(boundaries[0]) for _ in range(n)]
+    for i in range(1, n - 1):
+        dt_prev = times[i] - times[i - 1]
+        dt_next = times[i + 1] - times[i]
+        if dt_prev <= 0.0 or dt_next <= 0.0:
+            continue
+        prev_seg = boundaries[i] - boundaries[i - 1]
+        next_seg = boundaries[i + 1] - boundaries[i]
+        v = np.zeros_like(boundaries[i])
+        moving_prev = np.abs(prev_seg) > 1e-9
+        moving_next = np.abs(next_seg) > 1e-9
+        same_dir = (prev_seg * next_seg) > 0.0
+        mask = moving_prev & moving_next & same_dir  # pass through
+        v[mask] = 0.5 * (prev_seg[mask] / dt_prev + next_seg[mask] / dt_next)
+        velocities[i] = np.clip(v, -max_speed, max_speed)
+    return velocities
+
+
+def hermite(
+    q0: np.ndarray, q1: np.ndarray, v0: np.ndarray, v1: np.ndarray, dt: float, u: float
+) -> np.ndarray:
+    """Cubic Hermite position for the interval [q0, q1] with end velocities."""
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = u3 - 2.0 * u2 + u
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = u3 - u2
+    return h00 * q0 + h10 * dt * v0 + h01 * q1 + h11 * dt * v1
+
+
 @dataclass
 class _HoldState:
     """Per-episode simultaneous-hold accounting and latched grip checks."""
@@ -415,32 +468,25 @@ class TwoArmCubeEnv:
     def run_episode(self, plan: list[oracle.Phase], seed: int | None = None) -> EpisodeResult:
         """Execute an oracle plan; returns the episode outcome and metrics.
 
-        Phase-boundary targets are solved with IK once per phase; a target that
-        equals the previous one (position + quaternion + gripper) keeps the
-        current joints instead (no IK, the arm stands still). Execution then
-        interpolates the joint angles between the boundary solutions. Every
-        control tick updates the simultaneous-hold counter and the latched grip
-        checks before the always-on failure conditions are evaluated.
+        Pass 1 solves the phase-boundary joint targets with IK once per phase
+        (a target that equals the previous one keeps the current joints, so a
+        parked arm costs no solve). Pass 2 executes a C1-continuous joint-space
+        trajectory through those boundaries (see :func:`boundary_velocities`):
+        the velocity is continuous everywhere, zero at holds and direction
+        changes, and clamped to ``cfg.max_joint_speed``; the gripper commands
+        ramp with :func:`smoothstep` over ``cfg.gripper_ramp_s`` instead of
+        stepping. Joint-space interpolation (rather than per-tick Cartesian IK)
+        cannot leave the reachable set on straight-line paths. Every control
+        tick updates the simultaneous-hold counter and the latched grip checks
+        before the always-on failure conditions are evaluated.
         """
         cfg = self.cfg
         cube = self.reset(seed=seed)
         self._hold = _HoldState()
         steps_per_tick = max(1, round(cfg.control_dt / self.model.opt.timestep))
         steps = 0
-
-        # Joint-space execution: phase boundary targets are solved with IK once
-        # per phase; the path between them interpolates the joint angles.
-        # Cartesian per-tick IK fails on straight-line paths that cross
-        # unreachable (position x orientation) sets mid-phase; joint-space
-        # interpolation cannot leave the reachable set.
-        cur_q: dict[str, np.ndarray] = {
-            side: np.array(self._home_q[side], dtype=float) for side in SIDES
-        }
-        # The arms start parked at their plan home target: any arm whose first
-        # command is still home holds its joints without an IK solve.
-        prev_cmd: dict[str, oracle.ArmTarget | None] = {
-            side: oracle.home_target(side, cube, cfg) for side in SIDES
-        }
+        nominal_z = float(self._cube_center_nominal[2])
+        open_q = 0.5 * (cfg.gripper_open_q + cfg.gripper_close_q)
 
         result = EpisodeResult(
             success=False,
@@ -454,28 +500,32 @@ class TwoArmCubeEnv:
             weld_drift_mm=0.0,
             violations=[],
         )
-        nominal_z = float(self._cube_center_nominal[2])
 
+        # ---- pass 1: phase-boundary joint targets (warm-chained IK) ---------
+        boundaries: list[dict[str, np.ndarray]] = [
+            {side: np.array(self._home_q[side], dtype=float) for side in SIDES}
+        ]
+        prev_cmd: dict[str, oracle.ArmTarget] = {
+            side: oracle.home_target(side, cube, cfg) for side in SIDES
+        }
+        phase_ticks: list[int] = []
+        releases: list[tuple[str, ...]] = []
+        gripper_targets: list[dict[str, float]] = []
         for ph in plan:
-            # A phase whose gripper target flips from closed to open is a
-            # deliberate release by that side (C1 for the holder, D2 for the
-            # receiver): stop policing that grip, otherwise the opening jaws
-            # would hard-fail as `grip_lost_<side>`.
-            open_q = 0.5 * (cfg.gripper_open_q + cfg.gripper_close_q)
-            for side in SIDES:
-                was_closed = prev_cmd[side].gripper_q <= open_q
-                now_open = ph.side_cmds[side].gripper_q > open_q
-                if was_closed and now_open:
-                    self._hold.latched[side] = False
-            tgt_q: dict[str, np.ndarray] = {}
+            releases.append(
+                tuple(
+                    side
+                    for side in SIDES
+                    if prev_cmd[side].gripper_q <= open_q < ph.side_cmds[side].gripper_q
+                )
+            )
+            tgt_q = {side: boundaries[-1][side].copy() for side in SIDES}
             for side in SIDES:
                 tgt = ph.side_cmds[side]
                 if prev_cmd[side] == tgt:
-                    # the target did not change: hold the current joints
-                    tgt_q[side] = cur_q[side].copy()
-                    continue
+                    continue  # parked arm: hold the current joints
                 warm = np.array(self.data.qpos, dtype=float)
-                warm[self.iks[side].qpos_adr] = cur_q[side]
+                warm[self.iks[side].qpos_adr] = boundaries[-1][side]
                 ok, q_sol, _, _ = self.iks[side].solve_with_seeds(
                     np.asarray(tgt.pos),
                     np.asarray(tgt.quat),
@@ -484,17 +534,46 @@ class TwoArmCubeEnv:
                 )
                 if not ok:
                     return self._finish(result, False, f"ik_{side}", ph.name, steps)
-                tgt_q[side] = q_sol
-            q0 = {side: cur_q[side].copy() for side in SIDES}
-            n_ticks = max(1, round(ph.duration_s / cfg.control_dt))
+                tgt_q[side] = np.array(q_sol, dtype=float)
+            boundaries.append(tgt_q)
+            phase_ticks.append(max(1, round(ph.duration_s / cfg.control_dt)))
+            gripper_targets.append({side: float(ph.side_cmds[side].gripper_q) for side in SIDES})
+            prev_cmd = {side: ph.side_cmds[side] for side in SIDES}
+
+        times = [0.0]
+        for n_ticks in phase_ticks:
+            times.append(times[-1] + n_ticks * cfg.control_dt)
+        velocities = {
+            side: boundary_velocities([b[side] for b in boundaries], times, cfg.max_joint_speed)
+            for side in SIDES
+        }
+        boundary_q = {side: [b[side] for b in boundaries] for side in SIDES}
+
+        # ---- pass 2: execute the smooth trajectory ---------------------------
+        gripper_start = {
+            side: float(oracle.home_target(side, cube, cfg).gripper_q) for side in SIDES
+        }
+        gripper_cmd = dict(gripper_start)
+        for i, ph in enumerate(plan):
+            for side in releases[i]:  # deliberate release: stop policing the grip
+                self._hold.latched[side] = False
+            n_ticks = phase_ticks[i]
+            dt_ph = times[i + 1] - times[i]
+            q0 = {side: boundary_q[side][i] for side in SIDES}
+            q1 = {side: boundary_q[side][i + 1] for side in SIDES}
+            v0 = {side: velocities[side][i] for side in SIDES}
+            v1 = {side: velocities[side][i + 1] for side in SIDES}
             for k in range(n_ticks):
-                t = (k + 1) / n_ticks
+                u = (k + 1) / n_ticks
+                ramp = min(1.0, (k + 1) * cfg.control_dt / max(cfg.gripper_ramp_s, 1e-6))
+                ease = smoothstep(ramp)
                 for side in SIDES:
-                    tgt = ph.side_cmds[side]
-                    cur_q[side] = q0[side] + t * (tgt_q[side] - q0[side])
+                    q = hermite(q0[side], q1[side], v0[side], v1[side], dt_ph, u)
                     for j, name in enumerate(ik.ARM_JOINT_NAMES):
-                        self.data.ctrl[self._arm_act[(side, j)]] = float(cur_q[side][j])
-                    self.data.ctrl[self._gripper_act[side]] = float(tgt.gripper_q)
+                        self.data.ctrl[self._arm_act[(side, j)]] = float(q[j])
+                    g_tgt = gripper_targets[i][side]
+                    gripper_cmd[side] = gripper_start[side] + ease * (g_tgt - gripper_start[side])
+                    self.data.ctrl[self._gripper_act[side]] = float(gripper_cmd[side])
                 for _ in range(steps_per_tick):
                     self._mj.mj_step(self.model, self.data)
                 steps += steps_per_tick
@@ -502,12 +581,16 @@ class TwoArmCubeEnv:
                 early = self._hard_fail(ph.name, steps, nominal_z)
                 if early is not None:
                     return early
-            # phase-end predicate
+            # phase-end predicate and latch bookkeeping
             fail = self._phase_check(ph, nominal_z)
             if fail is not None:
                 return self._finish(result, False, fail, ph.name, steps)
             self._latch_phase_check(ph)
-            prev_cmd = {side: ph.side_cmds[side] for side in SIDES}
+            gripper_start = {
+                side: gripper_start[side]
+                + smoothstep(1.0) * (gripper_targets[i][side] - gripper_start[side])
+                for side in SIDES
+            }
 
         # final gates
         v, w = self.cubelet_speeds()

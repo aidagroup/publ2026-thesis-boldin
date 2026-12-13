@@ -144,6 +144,16 @@ class Scene2Config:
     # -- control ---------------------------------------------------------------
     control_dt: float = 0.01  # IK runs at 100 Hz; oracle targets refresh per phase
     settle_steps: int = 250  # 0.5 s settle after reset
+    # The joint-space trajectory is C1-continuous across the phase boundaries
+    # (Hermite pass-through with zero velocity at holds and direction changes):
+    # plain per-phase linear interpolation makes the joint velocity jump from 0
+    # to full speed at every one of the 21 boundaries, which reads as a jerk in
+    # the demo (measured: 20-38 rad/s^2 acceleration spikes exactly at those
+    # times). The joint speed is clamped to keep the pass-through gentle.
+    max_joint_speed: float = 1.8  # rad/s, per-joint velocity clamp on the spline
+    # the jaws close/open over this ramp instead of jumping to the new command
+    # (a step would shake the cube through the stiff pad contact)
+    gripper_ramp_s: float = 0.25
 
     # -- E0 oracle targets (runtime; metres; relative to the cube centre) ------
     # Side grasp: the jaws close on the same pm x face pair from both sides and
