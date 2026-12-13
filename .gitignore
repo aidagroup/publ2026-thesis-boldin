@@ -233,6 +233,10 @@ checkpoints/
 *.pt
 *.pth
 *.safetensors
+# Transient E0 scene rebuilds: config-override probes write a throwaway scene2_*.xml next
+# to the committed asset (it must live there for the relative meshdir to resolve)
+callosum/experiments/bicube/assets/scene2_*.xml
+
 # Datasets / demonstrations / renders
 data/
 datasets/

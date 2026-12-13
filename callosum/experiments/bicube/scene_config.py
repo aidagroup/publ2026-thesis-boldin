@@ -1,10 +1,22 @@
-"""Configuration for the two-arm scene and the E0 oracle (static hold + handoff).
+"""Configuration for the two-arm scene and the E0 oracle (joint hold + handover).
 
-Everything sim-related for step 2 (scene geometry, arm servo tuning, collision
-classes, phase timings, E0 gates) lives here so that `config.py` (the cube's
-own tunables from step 0/1) stays untouched. `Scene2Config` may override the
-cube's weld/servo parameters for the assembled scene only — the cube asset
-files themselves are regenerated with `build_cube2.py` and stay as committed.
+Everything sim-related for step 2R (scene geometry, arm servo tuning, collision
+classes, phase timings, E0 gates) lives here so that `config.py` (the cube's own
+tunables from step 0/1) stays untouched. `Scene2Config` may override the cube's
+weld/servo parameters for the assembled scene only — the cube asset files
+themselves are regenerated with `build_cube2.py` and stay as committed.
+
+E0 v2 (2026-12-13): both arms hold the cube simultaneously and one hands it to
+the other without any wrist rotation. That requires a horizontal side grasp
+(tilt 0, gripper main frames vertical behind the hands) at the arms' shoulder
+height, so the cube sits on a stand: the arms face each other (270/90 deg) and
+grip the same pair of opposite (pm x) faces from both sides, with the contact
+bands separated along the approach axis. With the cube on the tabletop the side
+grasp is out of reach (wrist-pitch needs ~180 deg vs the +-95 deg limit); with
+the cube at the shoulder height it solves to ~2 mm / ~1.4 deg.
+
+Fields marked "baked" are compiled into the committed `assets/scene2.xml`; any
+override needs `scripts/experiments/bicube/build_scene2.py` to regenerate it.
 """
 
 from __future__ import annotations
@@ -23,9 +35,9 @@ SIDES: tuple[str, str] = ("left", "right")
 # bit (contype); `conaffinity` lists the classes it may touch. Pairs absent from
 # every conaffinity never generate contacts, which implements the contact map:
 # cubelets do not collide with each other; arm geoms do not collide with their
-# own arm; fingers collide with the cube, the table/world and the *other* arm;
-# finger-finger contact is disabled (a legal grasp approaches the cube from
-# opposite sides and never needs it).
+# own arm; fingers collide with the cube, the stand/table and the *other* arm;
+# finger-finger contact is disabled (the two parallel grippers grip the same
+# face pair from opposite sides, so their jaw fingers never need to touch).
 CONT_LEFT_ARM = 1
 CONT_RIGHT_ARM = 2
 CONT_LEFT_FINGER = 4
@@ -37,7 +49,7 @@ CONT_WORLD = 32
 # frames coincide with this point at zero opening and the jaws separate
 # symmetrically along +-x of the site frame, so it is opening-independent.
 # Site axes: x = jaw closing direction, -y = finger approach direction,
-# z = pad long axis. Pad inner faces sit at site-local x = +-q at opening q.
+# z = pad long axis (vertical for a side grasp).
 EE_SITE_POS = (0.000438, -0.119373, -0.000066)
 
 
@@ -45,158 +57,126 @@ EE_SITE_POS = (0.000438, -0.119373, -0.000066)
 class Scene2Config:
     """All tunables of the two-arm bicube scene and the E0 gate probes."""
 
-    # -- scene layout ---------------------------------------------------------
+    # -- scene layout (BAKED into scene2.xml) ---------------------------------
     table_top_z: float = 0.05  # height of the tabletop surface
     table_half: tuple[float, float, float] = (0.25, 0.5, 0.025)  # box half-sizes
     arm_dist: float = 0.28  # base distance of each arm from the cube centre
     arm_base_z: float = 0.05  # arms are bolted on the tabletop (== table_top_z)
     # Per-arm approach azimuth (deg, world yaw of the base position from the
-    # cube centre): the left arm stays on -y (270, grips the +-x faces), the
-    # right arm stands on +x (0, grips the +-y faces) — the adjacent-faces
-    # layout. With the diametral +-y placement the two ~200 mm wrist plates
-    # overlapped in every handoff configuration (~200 N contacts, measured);
-    # at 90 deg azimuth each plate leans over its own face, which is also the
-    # layout the E1 layer turn needs (adjacent-face grips).
+    # cube centre). E0 v2: the arms face each other along +-y and grip the same
+    # pm x face pair from both sides (a physically valid simultaneous dual grip;
+    # the adjacent-face layout makes the two jaw fingers interpenetrate).
     left_azimuth_deg: float = 270.0
-    right_azimuth_deg: float = 0.0
+    right_azimuth_deg: float = 90.0
+    # Cube stand (baked): a box on the tabletop that brings the cube centre to
+    # the arms' shoulder height (0.1694 m) so a horizontal side grasp is
+    # reachable. Centre z = table_top_z + stand_height.
+    stand_half_xy: float = 0.032
+    stand_height: float = 0.090
 
-    # -- servo tuning (both arms) ---------------------------------------------
+    # -- servo tuning (BAKED) --- the working E0 v1 values are now defaults ---
     # kp sized for gravity-load tracking: the extended arm carries ~3 N*m of
-    # gravity torque; kp=40 sagged ~3 cm, kp=1000 holds ~3 mm (the autumn
-    # ManiSkill agent used stiffness 1000 / damping 100).
-    arm_kp: float = 1000.0  # N*m/rad, position servo stiffness
+    # gravity torque; kp=40 sagged ~3 cm, kp=1000 holds ~3 mm.
+    arm_kp: float = 3000.0  # N*m/rad, position servo stiffness
     arm_kv: float = 30.0  # N*m*s/rad, position servo damping
-    # gravity torque of the extended arm is ~5-6 N*m: the autumn ManiSkill
-    # agent used force_limit 100; +-30 keeps the servos unsaturated at the
-    # working poses while still bounding contact forces.
+    # gravity torque of the extended arm is ~5-6 N*m: +-30 keeps the servos
+    # unsaturated at the working poses while still bounding contact forces.
     arm_forcerange: tuple[float, float] = (-30.0, 30.0)
     joint_armature: float = 0.02  # reflected servo inertia
     joint_damping: float = 0.1
     joint_frictionloss: float = 0.05
-    gripper_kp: float = 800.0  # N/m on the right_clamp prismatic joint
+    gripper_kp: float = 2000.0  # N/m on the right_clamp prismatic joint
     gripper_kv: float = 2.0
-    gripper_forcerange: tuple[float, float] = (-8.0, 8.0)  # bounds the squeeze (~4 N per pad)
+    gripper_forcerange: tuple[float, float] = (-8.0, 8.0)  # bounds the squeeze
 
-    # -- gripper geometry (nominal, metres; grasp width == cube side) ----------
-    gripper_open_q: float = (
-        0.037  # fully open (URDF limit): clears the yawed cube's corners on descent
-    )
-    # closing law: see `gripper_close_q` (finger-clearance limit; the squeeze
-    # force is bounded by `gripper_forcerange`).
-    # grasp band on the cube faces: EE target z = cube centre z + offset
-    # (negative = lower band: keeps the finger bodies clear of the top face so
-    # a deeper close is possible without clipping).
-    grasp_z_offset: float = 0.0
-    # finger-clearance gap of the closing law: close_q = pitch - clearance
-    # (2.14 mm keeps the finger bodies clear at tau = 90; a sweep tunes it).
-    close_q_clearance: float = 0.006  # working base: press = k_contact * clearance
-
-    # -- contact/collision parameters -----------------------------------------
-    finger_friction: float = 1.5  # slide friction of pads/fingers vs the cube
-    # Pad half-width along the cube face (the pad box's z half-size). The URDF
-    # ships 9.5 mm (19 mm pads), which grips the side faces on a 7 mm edge
-    # strip at offset_y = 31 mm — a +-6 mm cube drift (the holder's lift
-    # ratchet) plus yaw jitter eats the strip and the pads slip off (~1.6% of
-    # episodes). 17.5 mm half-width (35 mm pads) gives a ~15 mm strip and a
-    # ~20 mm drift tolerance. Bigger collision, honest contact, visual mesh
-    # untouched.
+    # -- gripper geometry (BAKED; grasp width == cube side) -------------------
+    gripper_open_q: float = 0.037  # fully open (URDF limit)
+    # Pad half-width along the cube face (the pad box's z half-size, vertical
+    # for the side grasp). The URDF ships 9.5 mm (19 mm pads); the working E0
+    # value is 17.5 mm: a 35 mm band tolerates the residual cube drift under the
+    # squeeze. The pad height stays stock (taller pads reach the table/stand).
     pad_face_half: float = 0.0175
+    finger_friction: float = 3.0  # slide friction of pads/fingers vs the cube
     # pad/finger-cubelet contact stiffness: MuJoCo averages the two geoms'
-    # solref into the contact (equal priority, solmix 1), so the finger-class
-    # geoms must carry the same short time constant as the upgraded cubelets —
-    # with the compiler default (0.02, 1) the pair contact stays soft
-    # (~0.15 N/mm), the squeeze press collapses to ~0.3 N per pad and the
-    # cube slips out of the jaws mid-lift.
+    # solref into the contact, so the finger-class geoms must carry the same
+    # short time constant as the upgraded cubelets.
     finger_solref: tuple[float, float] = (0.004, 1.0)
-    # sharp impedance: full stiffness by ~0.3 mm penetration, dmax near 1 —
-    # the squeeze press is k_contact-limited, and a soft impedance would need
-    # millimetres of pad penetration (wedge contacts, weak normal force)
+    # sharp impedance: full stiffness by ~0.3 mm penetration, dmax near 1.
     finger_solimp: tuple[float, float, float] = (0.95, 0.999, 0.0003)
-    # gripper jaw-couple (mimic) equality stiffness: the compiler default
-    # (0.02, 1) lets the slave jaw lag the master by ~0.2 mm under load.
+    # gripper jaw-couple (mimic) equality stiffness.
     couple_solref: tuple[float, float] = (0.005, 1.0)
-    # frictional-to-normal constraint impedance ratio; MuJoCo's regularized
-    # friction creeps under loads well below the cone limit with the default
-    # ratio 1 (the cube slides down the pads at ~10 mm/s under a 15 N
-    # friction capacity); 10+ makes the friction constraints effectively stick
-    # 25: the regularized friction creeps under a below-limit load at a rate
-    # ~1/impratio; at the default-derived 10 the cube slid ~11 mm down the
-    # receiver's grip over the 6 s lift+settle (z_off gate), at 25 the same
-    # hold keeps the creep inside the +-10 mm gate.
+    # frictional-to-normal constraint impedance ratio: with the default-derived
+    # ratio the regularized friction creeps under a below-limit load (~1/impratio);
+    # 25 keeps the creep inside the E0 gates.
     solver_impratio: float = 25.0
     cubelet_condim: int = 3  # the cube asset ships frictionless (condim=1)
     cubelet_friction: float = 1.0
-    # pad-cubelet contact stiffness: MuJoCo soft contacts scale stiffness with
-    # effective mass, so the light jaws need a short time constant to press
-    # with newtons instead of ~0.1 N (see scene_xml cubelet upgrade)
     cubelet_solref: tuple[float, float] = (0.004, 1.0)
     cubelet_solimp: tuple[float, float, float] = (0.95, 0.99, 0.001)
-    # welds may need more strength under gravity + grasp loads than in the
-    # gravity-free G1 probe; these override the cube XML inside the scene only.
     weld_solref: tuple[float, float] = (0.005, 1.0)
     weld_solimp: tuple[float, float, float] = (0.95, 0.99, 0.0001)
 
-    # -- IK --------------------------------------------------------------------
+    # -- IK (runtime) ---------------------------------------------------------
     # Tolerances follow the autumn scripted expert (IK_POSITION_TOL 3 mm,
     # IK_ANGLE_TOL 8 deg): the folded postures this arm needs are near
     # singularities, so exact 6-D convergence is not achievable and not needed
     # (the pads straddle the cube and the servo tracks the EE target anyway).
     ik_damping: float = 0.08  # lambda^2 floor of the DLS normal equations
-    ik_max_iters: int = 100
-    ik_step_limit: float = 0.3  # max |dq| (rad) per DLS iteration
+    ik_max_iters: int = 150
+    ik_step_limit: float = 0.25  # max |dq| (rad) per DLS iteration
     ik_tol_pos: float = 4e-3  # metres (pads straddle the cube; squeeze compensates)
     ik_tol_rot: float = 0.14  # radians (~8 deg)
+    # The side-grasp target pose is structurally ~2 mm short along the jaw axis;
+    # a ~1.4 deg hand yaw is a legal grasp. Weighting position above rotation
+    # makes the DLS trade that yaw for the position instead of stopping ~8 mm
+    # short (equal weighting; measured on the Mac).
+    ik_pos_weight: float = 1.0
+    ik_rot_weight: float = 0.15
 
     # -- control ---------------------------------------------------------------
     control_dt: float = 0.01  # IK runs at 100 Hz; oracle targets refresh per phase
     settle_steps: int = 250  # 0.5 s settle after reset
 
-    # -- E0 oracle targets (metres; relative to the cube centre) ---------------
-    grasp_tilt_rad: float = math.radians(
-        90.0
-    )  # fingers straight down: the finger bodies clear the cube
-    # per-arm tilt override for the receiver: at tilt < 90 both grippers'
-    # wrist housings lean toward their own bases, which is what lets the two
-    # arms dual-grip the cube at y = +-31 mm at all — the housings are ~200 mm
-    # tall and their facing edges collide around z ~ +180 mm at tilt 90
-    # (~200 N contacts blocked the receiver's approach). The pad press normal
-    # stays along the cube face normal for any tilt (the pitch is about world
-    # x), so the grasp quality is unchanged; the receiver tilt costs IK
-    # reach margin, hence 80, not less.
-    receiver_tilt_rad: float | None = None
-    grasp_offset_y: float = 0.024  # site offset at grasp (13 mm face strips)
-    approach_depth: float = 0.02  # pre-grasp back-off along the finger direction
-    lift_height: float = 0.05
-    # lift granularity: joint-space interpolation between far-apart IK
-    # waypoints arcs the TCP toward the arm's base mid-segment, and the pads'
-    # friction ratchets the cube along with it (the receiver dragged its cube
-    # +60 mm over a 3-segment 30 mm lift). Short segments keep every arc small.
-    lift_segments: int = 6
-    home_offset_y: float = 0.13  # site y of the home pose (parked clear of the lift corridor)
-    home_lift_z: float = 0.03  # home floats this far above the cube centre height
+    # -- E0 oracle targets (runtime; metres; relative to the cube centre) ------
+    # Side grasp: the jaws close on the same pm x face pair from both sides and
+    # the TCP sits grasp_offset_y from the cube centre along the arm's base
+    # direction; the two arms' contact bands are separated by 2*grasp_offset_y
+    # (48 mm at the working 24 mm offset) so the two grippers' pads, which are
+    # rotated 45 deg about the jaw axis and project 42 mm along the face, stay
+    # 6 mm apart (static measurement). The hand is
+    # pitched 45 deg about the jaw axis (which leaves the pad faces parallel to
+    # the cube faces): a truly horizontal hand sits exactly on the elbow-fold
+    # reach boundary, where the reset yaw jitter pushes the IK short (~5-8 mm
+    # residual, ~35% of episodes); at 45 deg the nominal residual is ~1 mm /
+    # 0.8 deg and the worst over 256 jittered episodes is ~3.7 mm / 3.3 deg
+    # (static measurement on the Mac, 2026-12-13). The orientation is constant
+    # in every phase, so the arms still never rotate their wrists.
+    grasp_tilt_rad: float = math.radians(45.0)
+    grasp_offset_y: float = 0.024
+    grasp_z_offset: float = 0.0
+    # finger-clearance gap of the closing law: close_q = pitch - clearance
+    # (the squeeze force is bounded by `gripper_forcerange`).
+    close_q_clearance: float = 0.006
+    # Home = the grasp xy, this far above the grasp pose, same orientation (so
+    # the arm never rotates its wrist); the descent and the retreat are vertical.
+    home_lift_z: float = 0.090
+    descend_segments: int = 3
+    lift_height: float = 0.030
+    lift_segments: int = 3
     cube_jitter_xy: float = 0.005  # reset jitter: +-5 mm xy
     cube_jitter_yaw_deg: float = 3.0  # reset jitter: +-3 deg yaw
 
     # -- E0 phase durations (s); each >= 0.2 s so targets stay at ~5 Hz --------
-    dur_pregrasp: float = 1.4
-    dur_approach: float = 0.6
-    # hover phase: swing first to a point backed off along the approach axis
-    # (at grasp altitude), then pass forward beside the faces with open jaws
-    # (a direct low swing home->pregrasp knocks the cube away; an "above the
-    # cube" hover is out of this arm's workspace)
-    dur_hover: float = 1.2
-    hover_backoff: float = 0.05
+    dur_descend_seg: float = 0.4
     dur_squeeze: float = 0.8
-    dur_lift: float = 2.0
-    dur_receiver_pregrasp: float = 2.0
-    dur_release: float = 1.6
-    # 6 s: the cube's yaw/tilt rocking in the off-centre grip decays with a
-    # time constant of a few seconds; at 4 s ~1% of episodes still exceeded
-    # the wspeed gate (0.3 rad/s) at the final measurement.
-    dur_settle: float = 6.0
+    dur_joint_hold: float = 0.6
+    dur_release: float = 0.8
+    dur_retreat_seg: float = 0.4
+    dur_lift_seg: float = 0.5
+    dur_settle: float = 5.0
 
-    # -- E0 success/failure gates ----------------------------------------------
-    drop_z_margin: float = 0.012  # cube centre below nominal-0.012 => dropped
+    # -- E0 success/failure gates (runtime) ------------------------------------
+    drop_z_margin: float = 0.012  # cube centre below nominal-margin => dropped
     wander_xy: float = 0.06  # cube centre beyond this from the origin => off table
     success_xy_tol: float = 0.03  # final cube centre within 3 cm of the origin
     success_z_tol: float = 0.01  # final height vs the (lifted) grasp height
@@ -204,25 +184,29 @@ class Scene2Config:
     success_wspeed_tol: float = 0.3  # rad/s max cubelet angular speed at the end
     torque_saturation_frac: float = 0.98  # |force| > frac*forcerange => saturated
     drift_tol_mm: float = 2.0  # welded cubelets stay assembled (G1 tolerance)
+    # Joint hold: both pad pairs must touch the cube with at least this normal
+    # force for at least this many control ticks (20 ticks = 0.2 s).
+    joint_hold_min_ticks: int = 20
+    grip_contact_min_force: float = 0.5  # N per pad-cube contact
 
     @property
     def gripper_close_q(self) -> float:
         """Closing target for `right_clamp` at the finger-clearance limit.
 
-        The finger bodies ride behind the pads; with the fingers straight down
-        (tau = 90 deg) their inner edges reach x_local = q + clearance, so they
-        clip the cube's side faces unless q >= pitch - clearance. Closing to
-        that limit presses each pad `clearance` into the face (force bounded by
-        `gripper_forcerange`); `grasp_z_offset` can lower the band to buy a
-        deeper close.
+        The finger bodies ride behind the pads; the pads must press
+        `clearance` into each face (force bounded by `gripper_forcerange`).
         """
         return BiCubeConfig().pitch - self.close_q_clearance
 
-    def tilt_for(self, side: str) -> float:
-        """Grasp tilt of one arm (the receiver may lean out per `receiver_tilt_rad`)."""
-        if side == "right" and self.receiver_tilt_rad is not None:
-            return self.receiver_tilt_rad
-        return self.grasp_tilt_rad
+    @property
+    def stand_top_z(self) -> float:
+        """Top surface of the cube stand (= the cube's bottom face height)."""
+        return self.table_top_z + self.stand_height
+
+    @property
+    def cube_center_z(self) -> float:
+        """Nominal cube centre height at reset (on the stand)."""
+        return self.stand_top_z + BiCubeConfig().pitch
 
     def azimuth_rad(self, side: str) -> float:
         """Approach azimuth of one arm in radians (see `left_azimuth_deg`)."""

@@ -1,5 +1,11 @@
-"""IK and scene physics tests (skip when mujoco is unavailable, e.g. CI)."""
+"""Scene/IK physics tests of the E0 v2 env (skip when mujoco is unavailable, e.g. CI without sandbox).
 
+Integration tests: they compile the committed scene, create the env (which
+solves the home poses and settles the cube on its stand) and run only static
+kinematics/collision checks on the double-grip pose — no episode is executed.
+"""
+
+import dataclasses
 import math
 
 import numpy as np
@@ -9,13 +15,14 @@ mujoco = pytest.importorskip("mujoco")
 
 from callosum.experiments.bicube import ik, oracle
 from callosum.experiments.bicube.config import BiCubeConfig
-from callosum.experiments.bicube.env2 import TwoArmCubeEnv
-from callosum.experiments.bicube.scene_config import Scene2Config
-from callosum.experiments.bicube.scene_xml import (
-    build_scene_xml,
-    default_scene_path,
-    grasp_quat_world,
+from callosum.experiments.bicube.e0_config import temp_scene
+from callosum.experiments.bicube.env2 import (
+    GRIP_LOST_GRACE_TICKS,
+    EpisodeResult,
+    TwoArmCubeEnv,
 )
+from callosum.experiments.bicube.scene_config import Scene2Config
+from callosum.experiments.bicube.scene_xml import grasp_quat_world
 
 CFG = Scene2Config()
 PITCH = BiCubeConfig().pitch
@@ -24,6 +31,9 @@ PITCH = BiCubeConfig().pitch
 @pytest.fixture(scope="module")
 def env() -> TwoArmCubeEnv:
     return TwoArmCubeEnv(cfg=CFG)
+
+
+# -- IK / kinematics -----------------------------------------------------------
 
 
 def test_rotation_error_matches_jacobian_finite_difference(env) -> None:
@@ -48,84 +58,97 @@ def test_rotation_error_matches_jacobian_finite_difference(env) -> None:
         assert w_fd == pytest.approx(jacr[:, solver.dof_adr[j]], abs=5e-4)
 
 
-def test_analytic_seed_lands_near_target(env) -> None:
-    """The closed-form seed is a useful basin selector for reachable poses."""
+def test_analytic_seed_lands_near_the_grasp_target(env) -> None:
+    """The closed-form seed is a useful basin selector for the side grasp."""
     solver = env.iks["right"]
-    center = np.array([0.0, 0.0, CFG.table_top_z + PITCH])
-    quat = grasp_quat_world("right", 0.0, CFG.grasp_tilt_rad, CFG.azimuth_rad("right"))
-    # the receiver stands on +x (azimuth 0): its grasp TCP is offset along +x
-    target = center + np.array([CFG.grasp_offset_y, 0.0, 0.0])
-    q_full = solver.analytic_seed(target, quat)
+    cube = oracle.CubePose((0.0, 0.0, CFG.cube_center_z), 0.0)
+    target = oracle.grasp_target(cube, "right", CFG)
+    q_full = solver.analytic_seed(np.asarray(target.pos), np.asarray(target.quat))
     q_arm = q_full[solver.qpos_adr]
     lo, hi = solver.jnt_range[:, 0], solver.jnt_range[:, 1]
     assert np.all(q_arm >= lo - 1e-9)
     assert np.all(q_arm <= hi + 1e-9)
-    # The seed must land in the designed basin: the FK residual has to be
-    # small enough for DLS to converge from it (regression guard for the
-    # seed-mapping bugs found in review).
-    pos, r_mat = solver.site_pose(q_full)
-    assert float(np.linalg.norm(pos - target)) < 0.03
+    pos, rot = solver.site_pose(q_full)
+    assert float(np.linalg.norm(pos - np.asarray(target.pos))) < 0.03
     r_target = np.empty(9)
-    mujoco.mju_quat2Mat(r_target, np.asarray(quat, dtype=float))
-    err_r = float(np.linalg.norm(ik.rotation_error(r_target.reshape(3, 3), r_mat)))
-    assert err_r < 0.2
+    mujoco.mju_quat2Mat(r_target, np.asarray(target.quat, dtype=float))
+    assert float(np.linalg.norm(ik.rotation_error(r_target.reshape(3, 3), rot))) < 0.2
 
 
-def test_ik_solves_e0_key_targets(env) -> None:
-    """The E0 plan targets are solvable from static seeds (tolerance 4 mm / 8 deg).
+def test_home_pose_matches_the_oracle_target(env) -> None:
+    """`_solve_homes` actually reaches the plan home pose (grasp orientation, +9 cm)."""
+    nominal = oracle.CubePose((0.0, 0.0, CFG.cube_center_z), 0.0)
+    for side in ("left", "right"):
+        target = oracle.home_target(side, nominal, CFG)
+        q_full = np.zeros(env.model.nq)
+        q_full[env.iks[side].qpos_adr] = env._home_q[side]
+        pos, rot = env.iks[side].site_pose(q_full)
+        assert float(np.linalg.norm(pos - np.asarray(target.pos))) < CFG.ik_tol_pos
+        r_target = np.empty(9)
+        mujoco.mju_quat2Mat(r_target, np.asarray(target.quat, dtype=float))
+        assert float(np.linalg.norm(ik.rotation_error(r_target.reshape(3, 3), rot))) < (
+            CFG.ik_tol_rot
+        )
+        # home is exactly above the grasp: no wrist rotation, xy unchanged
+        grasp = oracle.grasp_target(nominal, side, CFG)
+        assert target.pos[0] == pytest.approx(grasp.pos[0])
+        assert target.pos[1] == pytest.approx(grasp.pos[1])
+        assert target.pos[2] == pytest.approx(grasp.pos[2] + CFG.home_lift_z)
 
-    A small fraction of heavily jittered targets may sit at the reach boundary
-    (the folded postures are near-singular); require the bulk to converge and
-    the home poses to solve exactly.
-    """
+
+def test_ik_solves_the_e0_plan_targets(env) -> None:
+    """The plan's phase targets are solvable statically (home phases must always be)."""
     pose = env.reset(seed=3)
     plan = oracle.build_e0_plan(pose, CFG)
     solved = total = 0
-    for ph in plan:
+    for phase in plan:
         for side in ("left", "right"):
-            tgt = ph.side_cmds[side]
+            target = phase.side_cmds[side]
             q_template = np.zeros(env.model.nq)
             q_template[env.iks[side].qpos_adr] = env._home_q[side]
-            ok, _, ep, er = env.iks[side].solve_with_seeds(
-                np.asarray(tgt.pos),
-                np.asarray(tgt.quat),
+            ok, _q, err_pos, err_rot = env.iks[side].solve_with_seeds(
+                np.asarray(target.pos),
+                np.asarray(target.quat),
                 q_template,
                 env._seed_fallbacks(side, q_template),
             )
             solved += int(ok)
             total += 1
-            if ph.name in ("A0_holder_rotate", "D3_holder_roll_home", "E0_receiver_rotate"):
-                # rotate phases sit at the home poses: they must always solve
+            if phase.name in ("A1_holder_descend_1", "C2_holder_retreat_3", "D2_settle"):
+                # the plans' home poses are the env's own solved home poses
                 assert ok, (
-                    f"home {side} in {ph.name}: ep={1000 * ep:.1f} mm er={np.degrees(er):.1f} deg"
+                    f"home {side} in {phase.name}: "
+                    f"ep={1000 * err_pos:.1f} mm er={np.degrees(err_rot):.1f} deg"
                 )
-    # ~55% from static seeds; the in-episode warm-start chain covers the rest
-    assert solved >= 0.5 * total, f"only {solved}/{total} plan targets solvable"
+    assert solved >= 0.8 * total, f"only {solved}/{total} plan targets solvable"
 
 
 def test_site_is_the_pad_midpoint(env) -> None:
     """The EE site coincides with the pad-frame midpoint (the TCP contract)."""
     solver = env.iks["left"]
-    d = solver.data
-    d.qpos[:] = 0.0
-    d.qpos[solver.qpos_adr] = [0.05, -1.1, 1.3, -0.8, 0.1]
-    mujoco.mj_kinematics(env.model, d)
-    mujoco.mj_comPos(env.model, d)
-    site = d.site_xpos[solver.site_id].copy()
+    data = solver.data
+    data.qpos[:] = 0.0
+    data.qpos[solver.qpos_adr] = [0.05, -1.1, 1.3, -0.8, 0.1]
+    mujoco.mj_kinematics(env.model, data)
+    mujoco.mj_comPos(env.model, data)
+    site = data.site_xpos[solver.site_id].copy()
     pads = []
     for pad in ("left_clamp_1_pad", "left_clamp_2_pad"):
-        gid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, pad)
-        pads.append(d.geom_xpos[gid].copy())
+        geom = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, pad)
+        pads.append(data.geom_xpos[geom].copy())
     assert site == pytest.approx((pads[0] + pads[1]) / 2, abs=3e-4)
 
 
-def test_reset_jitter_within_bounds(env) -> None:
+# -- reset ---------------------------------------------------------------------
+
+
+def test_reset_puts_the_cube_on_the_stand(env) -> None:
     for seed in range(5):
         pose = env.reset(seed=seed)
         assert abs(pose.center[0]) <= CFG.cube_jitter_xy + 1e-9
         assert abs(pose.center[1]) <= CFG.cube_jitter_xy + 1e-9
         assert abs(math.degrees(pose.yaw_rad)) <= CFG.cube_jitter_yaw_deg + 1e-9
-        assert pose.center[2] == pytest.approx(CFG.table_top_z + PITCH)
+        assert pose.center[2] == pytest.approx(CFG.cube_center_z)
 
 
 def test_reset_has_no_forbidden_contacts_and_settles(env) -> None:
@@ -133,56 +156,149 @@ def test_reset_has_no_forbidden_contacts_and_settles(env) -> None:
     assert not env.forbidden_contact()
     assert env.is_finite()
     v, w = env.cubelet_speeds()
-    assert v < 0.01 and w < 0.1  # the cube rests on the table after the settle
+    assert v < 0.01 and w < 0.1  # the cube rests on the stand after the settle
     assert env.weld_drift_mm() < CFG.drift_tol_mm
+    assert np.asarray(env._cube_center_nominal) == pytest.approx([0.0, 0.0, CFG.cube_center_z])
+
+
+# -- contact rules and the static double grip ----------------------------------
 
 
 def test_contact_map_excludes_own_arm_and_cubelet_pairs(env) -> None:
     """Fold the arm onto itself: no self-collision contacts may appear."""
     solver = env.iks["left"]
-    d = solver.data
-    d.qpos[:] = 0.0
-    d.qpos[solver.qpos_adr] = [0.5, -3.0, 3.0, 1.0, 0.5]  # heavily folded
-    mujoco.mj_kinematics(env.model, d)
-    mujoco.mj_comPos(env.model, d)
-    mujoco.mj_collision(env.model, d)
+    data = solver.data
+    data.qpos[:] = 0.0
+    data.qpos[solver.qpos_adr] = [0.5, -3.0, 3.0, 1.0, 0.5]
+    mujoco.mj_kinematics(env.model, data)
+    mujoco.mj_comPos(env.model, data)
+    mujoco.mj_collision(env.model, data)
     left_bits = (1, 4)  # CONT_LEFT_ARM, CONT_LEFT_FINGER
-    for i in range(d.ncon):
-        con = d.contact[i]
-        t1, t2 = int(env.model.geom_contype[con.geom1]), int(env.model.geom_contype[con.geom2])
-        same_arm = t1 in left_bits and t2 in left_bits
-        assert not same_arm, f"own-arm contact at {con.pos}"
+    for i in range(data.ncon):
+        contact = data.contact[i]
+        type1 = int(env.model.geom_contype[contact.geom1])
+        type2 = int(env.model.geom_contype[contact.geom2])
+        assert not (type1 in left_bits and type2 in left_bits), f"own-arm contact at {contact.pos}"
 
 
-def test_generated_scene_compiles_from_text() -> None:
-    """The generator output (fresh text) compiles with the same object counts."""
-    from pathlib import Path
+def _set_double_grip(env: TwoArmCubeEnv, solutions: dict) -> None:
+    """Put the model into the static double-grip pose (no physics step)."""
+    for side in ("left", "right"):
+        env.data.qpos[env.iks[side].qpos_adr] = solutions[side]
+        for joint_name, sign in (("right_clamp", 1.0), ("left_clamp", -1.0)):
+            joint_id = mujoco.mj_name2id(
+                env.model, mujoco.mjtObj.mjOBJ_JOINT, f"{side}_{joint_name}"
+            )
+            env.data.qpos[int(env.model.jnt_qposadr[joint_id])] = sign * CFG.gripper_close_q
+    mujoco.mj_kinematics(env.model, env.data)
+    mujoco.mj_comPos(env.model, env.data)
+    mujoco.mj_collision(env.model, env.data)
 
-    urdf = (
-        Path(__file__).resolve().parents[3]
-        / "callosum"
-        / "assets"
-        / "so101_parallel_gripper"
-        / "so101_parallel_gripper.urdf"
+
+def test_static_joint_hold_pose(env) -> None:
+    """Both pad pairs touch the cube in the double-grip pose; no forbidden contacts.
+
+    Static only (`mj_kinematics`/`mj_collision`): the pads are placed at the E0
+    squeeze opening and must mechanically touch the cube. Contact *forces* are
+    not available without a constraint solve, so the checks use min_force=0.
+    """
+    pose = env.reset(seed=3)
+    solutions = {}
+    for side in ("left", "right"):
+        target = oracle.grasp_target(pose, side, CFG)
+        q_template = np.zeros(env.model.nq)
+        q_template[env.iks[side].qpos_adr] = env._home_q[side]
+        ok, q_sol, err_pos, err_rot = env.iks[side].solve_with_seeds(
+            np.asarray(target.pos),
+            np.asarray(target.quat),
+            q_template,
+            env._seed_fallbacks(side, q_template),
+        )
+        assert ok, f"{side} grasp IK failed ({1000 * err_pos:.1f} mm, {err_rot:.2f} rad)"
+        solutions[side] = q_sol
+    _set_double_grip(env, solutions)
+    assert not env.forbidden_contact(), env.forbidden_contact_pair()
+    pads = {side: env.pads_on_cube(side) for side in ("left", "right")}
+    assert pads["left"] >= 2, pads
+    assert pads["right"] >= 2, pads
+    # hand-to-hand clearances stay positive in the joint-hold pose
+    pad_geoms = {side: list(env._pad_geoms[side]) for side in ("left", "right")}
+    gaps = [
+        float(mujoco.mj_geomDistance(env.model, env.data, g_left, g_right, 0.5, None))
+        for g_left in pad_geoms["left"]
+        for g_right in pad_geoms["right"]
+    ]
+    assert min(gaps) > 0.0, f"the two pad sets overlap: {1000 * min(gaps):.2f} mm"
+
+
+def test_pads_on_cube_accepts_the_force_filter(env) -> None:
+    """`pads_on_cube(side, min_force)` filters contacts by normal force."""
+    pose = env.reset(seed=3)
+    solutions = {}
+    for side in ("left", "right"):
+        target = oracle.grasp_target(pose, side, CFG)
+        q_template = np.zeros(env.model.nq)
+        q_template[env.iks[side].qpos_adr] = env._home_q[side]
+        ok, q_sol, _err_pos, _err_rot = env.iks[side].solve_with_seeds(
+            np.asarray(target.pos),
+            np.asarray(target.quat),
+            q_template,
+            env._seed_fallbacks(side, q_template),
+        )
+        assert ok
+        solutions[side] = q_sol
+    _set_double_grip(env, solutions)
+    # kinematics-only state: forces are zero, so the force-filtered count is 0
+    assert env.pads_on_cube("left", CFG.grip_contact_min_force) == 0
+    assert env.pads_on_cube("left", 0.0) >= 2
+    assert env.pads_on_cube("right", 0.0) >= 2
+
+
+# -- compiled scene invariants -------------------------------------------------
+
+
+def test_episode_result_has_the_e0_v2_fields() -> None:
+    """The env result contract: joint-hold accounting plus final pad counts."""
+    names = {field.name for field in dataclasses.fields(EpisodeResult)}
+    assert {
+        "joint_hold_ticks",
+        "holder_pads_final",
+        "receiver_pads_final",
+    } <= names
+    result = EpisodeResult(
+        success=False,
+        reason="",
+        phase="",
+        steps=0,
+        cube_center=np.zeros(3),
+        pads_on_cube=0,
+        max_cubelet_speed=0.0,
+        max_cubelet_wspeed=0.0,
+        weld_drift_mm=0.0,
+        violations=[],
     )
-    import mujoco as mj
-
-    spec = mj.MjSpec.from_file(str(urdf))
-    text = build_scene_xml(CFG, spec.to_xml())
-    model = mj.MjModel.from_xml_string(
-        text,
-        {name: blob for name, blob in _walk_assets()},
-    )
-    assert model.nu == 13 and model.neq == 18
+    assert result.joint_hold_ticks == 0
+    assert result.holder_pads_final == 0
+    assert result.receiver_pads_final == 0
+    assert GRIP_LOST_GRACE_TICKS == 10
 
 
-def _walk_assets():
-    """(relative name, bytes) for every file the scene references."""
-    base = default_scene_path().parent
-    mesh_base = base / "../../../assets/so101_parallel_gripper"
-    tex_base = base / "../../../assets/rubik2"
-    out = []
-    for stl in sorted((mesh_base / "meshes" / "collision").glob("*.stl")):
-        out.append((f"meshes/collision/{stl.name}", stl.read_bytes()))
-    out.append(("sticker.png", (tex_base / "sticker.png").read_bytes()))
-    return out
+def test_generated_scene_compiles_with_the_e0_v2_invariants() -> None:
+    """A fresh rebuild from the config compiles to the expected model sizes."""
+    with temp_scene(CFG, "test") as xml_path:
+        model = mujoco.MjModel.from_xml_path(str(xml_path))
+    assert model.nq == 78
+    assert model.nv == 69
+    assert model.nu == 13
+    assert model.neq == 18
+    assert model.ngeom == 48
+    # grasp orientation helper and the side layout stay consistent
+    for side in ("left", "right"):
+        quat = grasp_quat_world(side, 0.0, CFG.grasp_tilt_rad, CFG.azimuth_rad(side))
+        assert quat == pytest.approx(
+            np.asarray(
+                oracle.grasp_target(
+                    oracle.CubePose((0.0, 0.0, CFG.cube_center_z), 0.0), side, CFG
+                ).quat
+            )
+        )

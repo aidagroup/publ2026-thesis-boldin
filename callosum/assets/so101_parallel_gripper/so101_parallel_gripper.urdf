@@ -2,12 +2,13 @@
 <!--
   SO-ARM101 arm + Robonine parallel gripper, flattened for ManiSkill/SAPIEN.
 
-  Source: roboninecom/SO-ARM100-101-Parallel-Gripper @ 305ad0f6e8f19e4e739616160cbdc7cae1ab153f,
+  Source: roboninecom/SO-ARM100-101-Parallel-Gripper @ 42b4e72 (HEAD when re-vendored
+  2026-12-13; the model files are unchanged since 305ad0f), file
   simulation/so_arm_101_description/urdf/so_101.urdf.xacro. See README.md next to this
   file for licences and the full list of modifications. In short:
     - ROS-only parts removed (xacro args/includes, mujoco tag, world link, safety_controller);
       base_link is the root.
-    - Mesh paths made relative; visual meshes decimated ~10x.
+    - Mesh paths made relative; the visual meshes are byte-identical upstream (no decimation).
     - clamp_1/clamp_2 collision: the upstream convex hulls fill the gap between the jaws,
       so each clamp uses two boxes (fingertip pad + finger body) instead. The gear rack
       (inside the gripper housing) has no collision.

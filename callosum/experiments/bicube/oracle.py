@@ -1,20 +1,28 @@
-"""Pure E0 oracle: the phase plan for static hold + handoff (no mujoco).
+"""Pure E0 v2 oracle: simultaneous dual grip + in-air handoff, no wrist rotation.
 
 The oracle is a code-as-policy: from the cube pose at reset it produces the
-ordered phases A-E (holder grasp -> lift 5 cm -> receiver grasp -> holder
-release -> settle) as EE/gripper targets. Targets refresh at phase boundaries
-(each phase lasts >= 0.2 s, i.e. the target rate stays around the fixed 5 Hz
-decision level); the env interpolates between them at its control rate.
+ordered phases A1-D2 as EE/gripper targets. E0 v2 requires BOTH arms to hold
+the cube at the same time and one to hand it to the other without rotating
+either hand: every phase keeps each arm's EE orientation equal to its side
+grasp orientation, so the arms only translate vertically. The holder descends
+from home onto the cube, squeezes, the receiver descends and squeezes too, both
+hold, the holder opens and retreats, and the receiver lifts the cube to the
+final height (see `build_e0_plan`).
+
+Targets refresh at phase boundaries (each phase lasts >= 0.2 s, i.e. the target
+rate stays around the fixed 5 Hz decision level); the env interpolates between
+them at its control rate and counts the control ticks on which both pad pairs
+press the cube.
 
 Transition predicates that need the simulator (pads touching the cube, the
-cube actually lifted) are emitted as check labels; the env evaluates them at
-phase ends. Episode success is the E-phase conjunction implemented in
-`final_success` below and evaluated by the env from its measurements.
+simultaneous hold duration, the cube actually lifted) are emitted as check
+labels; the env evaluates them at phase ends. Episode success is the E0 v2
+conjunction implemented in `final_success` below and evaluated by the env from
+its measurements.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -23,12 +31,16 @@ from callosum.experiments.bicube import logic
 from callosum.experiments.bicube.scene_config import SIDES, Scene2Config
 from callosum.experiments.bicube.scene_xml import grasp_quat_world
 
+# E0 roles: the left arm grips first and hands the cube to the right arm.
+HOLDER = "left"
+RECEIVER = "right"
+
 # Phase-end check labels interpreted by the env (they need sim measurements).
-CHECK_HOLDER_GRIP = "holder_grip"  # both holder pads touch the cube
-CHECK_LIFTED = "lifted"  # the cube followed the 5 cm lift
-CHECK_RECEIVER_GRIP = "receiver_grip"  # both receiver pads touch the cube
-CHECK_RELEASED = "released_to_receiver"  # holder released; cube still held
-CHECK_PLACED = "placed_on_table"  # holder released; the cube rests on the table
+CHECK_HOLDER_GRIP = "holder_grip"  # both holder pads press the cube
+CHECK_RECEIVER_GRIP = "receiver_grip"  # both receiver pads press the cube
+CHECK_JOINT_HOLD = "both_grip"  # both pad pairs held the cube simultaneously
+CHECK_HOLDER_RELEASED = "holder_released"  # holder let go; receiver keeps the cube
+CHECK_LIFTED = "lifted"  # the receiver carried the cube up by lift_height
 
 
 @dataclass(frozen=True)
@@ -58,180 +70,191 @@ class CubePose:
     yaw_rad: float
 
 
-def _arm_target_for_cube(
-    cube: CubePose, side: str, offset_y: float, z_lift: float, cfg: Scene2Config, gripper_q: float
-) -> ArmTarget:
-    """EE pose for grasping the faces at one arm's approach azimuth.
+def _base_dir(cube: CubePose, side: str, cfg: Scene2Config) -> np.ndarray:
+    """World unit vector from the cube centre towards the arm's base.
 
-    The TCP sits ``offset_y`` from the cube centre along the arm's base
-    direction (its approach azimuth); the jaws close perpendicular to that
-    direction, pressing the two opposite faces, and the fingers descend onto
-    the face on the arm's side.
+    The approach direction yaws with the cube, so the grasp targets follow the
+    reset jitter of the cube.
     """
-    c = np.asarray(cube.center, dtype=float)
-    # the approach direction yaws with the cube (the grasp orientation does)
-    base_dir = logic.quat_rotate(
+    return logic.quat_rotate(
         logic.quat_multiply(
             logic.quat_about_axis("z", cube.yaw_rad),
             logic.quat_about_axis("z", cfg.azimuth_rad(side)),
         ),
         np.array([1.0, 0.0, 0.0]),
     )
-    # grasp_z_offset shifts the grasp band on the cube faces (negative = lower
-    # band: keeps the finger bodies clear of the top face for a deeper close).
-    pos = c + base_dir * offset_y + np.array([0.0, 0.0, z_lift + cfg.grasp_z_offset])
-    quat = grasp_quat_world(side, cube.yaw_rad, cfg.tilt_for(side), cfg.azimuth_rad(side))
-    return ArmTarget(tuple(float(v) for v in pos), tuple(float(v) for v in quat), gripper_q)
 
 
-def home_target(side: str, z: float, cfg: Scene2Config) -> ArmTarget:
-    """Open-jaws home pose of one arm (no cube interaction).
+def grasp_target(cube: CubePose, side: str, cfg: Scene2Config, z_offset: float = 0.0) -> ArmTarget:
+    """EE target for the simultaneous side grasp of one arm.
 
-    The home sits ``home_offset_y`` out along the arm's own base direction.
-    The hand is rolled 180 degrees about its own y axis relative to the grasp
-    orientation: the wrist housing then hangs over the arm's OWN base instead
-    of over the shared workspace, which keeps the two arms' housings clear of
-    each other while the other arm lifts.
+    The TCP sits ``cfg.grasp_offset_y`` from the cube centre along the arm's
+    approach direction, on the cube-centre height plus ``cfg.grasp_z_offset``
+    and ``z_offset``. The horizontal side grasp (``cfg.grasp_tilt_rad == 0``)
+    puts the jaws around the same pair of opposite (pm x) faces from both
+    sides; the two arms' contact bands are separated by ``2*grasp_offset_y``.
+    The jaws are open in the returned target.
     """
-    base_dir = logic.quat_rotate(
-        logic.quat_about_axis("z", cfg.azimuth_rad(side)), np.array([1.0, 0.0, 0.0])
-    )
-    quat = grasp_quat_world(side, 0.0, cfg.tilt_for(side), cfg.azimuth_rad(side))
-    quat = logic.quat_multiply(quat, logic.quat_about_axis("y", math.pi))
-    pos = np.asarray(
-        [
-            base_dir[0] * cfg.home_offset_y,
-            base_dir[1] * cfg.home_offset_y,
-            z,
-        ]
-    )
+    center = np.asarray(cube.center, dtype=float)
+    pos = center + _base_dir(cube, side, cfg) * cfg.grasp_offset_y
+    pos = pos + np.array([0.0, 0.0, cfg.grasp_z_offset + z_offset])
+    quat = grasp_quat_world(side, cube.yaw_rad, cfg.grasp_tilt_rad, cfg.azimuth_rad(side))
     return ArmTarget(
         tuple(float(v) for v in pos), tuple(float(v) for v in quat), cfg.gripper_open_q
     )
 
 
-def _grasp_and_pregrasp(
-    cube: CubePose, side: str, z_lift: float, cfg: Scene2Config, gripper_q: float
-) -> tuple[ArmTarget, ArmTarget]:
-    """Grasp pose at the cube plus the pre-grasp pose backed off along -fingers."""
-    grasp = _arm_target_for_cube(cube, side, cfg.grasp_offset_y, z_lift, cfg, gripper_q)
-    fingers = -np.asarray(logic.quat_rotate(np.asarray(grasp.quat), np.array([0.0, 1.0, 0.0])))
-    pre_pos = np.asarray(grasp.pos) - cfg.approach_depth * fingers
-    pre = ArmTarget(tuple(float(v) for v in pre_pos), grasp.quat, gripper_q)
-    return grasp, pre
+def home_target(side: str, cube: CubePose, cfg: Scene2Config) -> ArmTarget:
+    """Open-jaws parked pose of one arm: the grasp pose raised by home_lift_z.
+
+    xy and orientation are exactly those of :func:`grasp_target`: the home is
+    straight above the grasp, so the arm only descends to the cube and retreats
+    back up - it never rotates its wrist in E0 v2.
+    """
+    grasp = grasp_target(cube, side, cfg)
+    pos = (grasp.pos[0], grasp.pos[1], grasp.pos[2] + cfg.home_lift_z)
+    return ArmTarget(pos, grasp.quat, cfg.gripper_open_q)
+
+
+def descend_series(home: ArmTarget, grasp: ArmTarget, cfg: Scene2Config) -> list[ArmTarget]:
+    """``cfg.descend_segments`` targets from the home pose down to the grasp pose.
+
+    The steps are uniform in z (the descent is purely vertical), the last target
+    is exactly the grasp pose, and the jaws stay open on every step.
+    """
+    n_seg = cfg.descend_segments
+    step = (float(grasp.pos[2]) - float(home.pos[2])) / n_seg
+    return [
+        ArmTarget(
+            (grasp.pos[0], grasp.pos[1], float(home.pos[2]) + step * (i + 1)),
+            grasp.quat,
+            home.gripper_q,
+        )
+        for i in range(n_seg)
+    ]
+
+
+def lift_series(grasp: ArmTarget, cfg: Scene2Config) -> list[ArmTarget]:
+    """``cfg.lift_segments`` targets raising the grasp pose by ``cfg.lift_height``.
+
+    xy, orientation and the jaw opening are copied from ``grasp`` (pass the
+    closed receiver target so the cube is lifted inside the grip); the last
+    target is at the full lift height.
+    """
+    n_seg = cfg.lift_segments
+    step = cfg.lift_height / n_seg
+    return [
+        ArmTarget(
+            (grasp.pos[0], grasp.pos[1], grasp.pos[2] + step * (i + 1)),
+            grasp.quat,
+            grasp.gripper_q,
+        )
+        for i in range(n_seg)
+    ]
+
+
+def _retreat_series(grasp: ArmTarget, home: ArmTarget, cfg: Scene2Config) -> list[ArmTarget]:
+    """``cfg.descend_segments`` targets from the released grasp pose back up to home.
+
+    The inverse of :func:`descend_series` (uniform z steps, same xy and
+    orientation, open jaws); the last target is the home pose.
+    """
+    n_seg = cfg.descend_segments
+    step = (float(home.pos[2]) - float(grasp.pos[2])) / n_seg
+    return [
+        ArmTarget(
+            (grasp.pos[0], grasp.pos[1], float(grasp.pos[2]) + step * (i + 1)),
+            grasp.quat,
+            grasp.gripper_q,
+        )
+        for i in range(n_seg)
+    ]
 
 
 def build_e0_plan(cube: CubePose, cfg: Scene2Config) -> list[Phase]:
-    """Build the ordered E0 phases A-E from the cube pose at reset."""
-    z0 = float(cube.center[2])
-    homes = {s: home_target(s, z0 + cfg.home_lift_z, cfg) for s in SIDES}
-    holder = "left"  # the left arm grasps first
-    receiver = "right"
+    """Build the ordered E0 v2 phases A1-D2 from the cube pose at reset.
+
+    Timeline (holder = left arm, receiver = right arm):
+
+    A1 holder descends home -> grasp in ``cfg.descend_segments`` vertical steps
+       (the receiver is parked at its home the whole time);
+    A2 holder squeezes (``CHECK_HOLDER_GRIP``);
+    B1 receiver descends home -> grasp (the holder keeps its grip);
+    B2 receiver squeezes (``CHECK_RECEIVER_GRIP``);
+    B3 both hold the cube (``CHECK_JOINT_HOLD``);
+    C1 holder opens its jaws (``CHECK_HOLDER_RELEASED``);
+    C2 holder retreats back up to home in ``cfg.descend_segments`` steps;
+    D1 receiver lifts the cube by ``cfg.lift_height`` in ``cfg.lift_segments``
+       steps (``CHECK_LIFTED`` on the last one);
+    D2 settle with the cube lifted (the receiver keeps it, the holder is home).
+
+    Every target of both arms carries the same grasp orientation
+    (``grasp_quat_world`` of its side and the cube yaw) - the plan contains no
+    wrist-rotation phase at all.
+    """
+    homes = {side: home_target(side, cube, cfg) for side in SIDES}
+    holder_grasp = grasp_target(cube, HOLDER, cfg)
+    receiver_grasp = grasp_target(cube, RECEIVER, cfg)
+    holder_close = ArmTarget(holder_grasp.pos, holder_grasp.quat, cfg.gripper_close_q)
+    receiver_close = ArmTarget(receiver_grasp.pos, receiver_grasp.quat, cfg.gripper_close_q)
+    holder_descend = descend_series(homes[HOLDER], holder_grasp, cfg)
+    receiver_descend = descend_series(homes[RECEIVER], receiver_grasp, cfg)
+    holder_retreat = _retreat_series(holder_grasp, homes[HOLDER], cfg)
+    receiver_lift = lift_series(receiver_close, cfg)
+    n_lift = cfg.lift_segments
 
     def phase(
         name: str, left: ArmTarget, right: ArmTarget, dur: float, check: str | None = None
     ) -> Phase:
-        return Phase(name, {"left": left, "right": right}, dur, check)
+        return Phase(name, {HOLDER: left, RECEIVER: right}, dur, check)
 
-    grasp_left, pre_left = _grasp_and_pregrasp(cube, holder, 0.0, cfg, cfg.gripper_open_q)
-    squeeze_left = ArmTarget(grasp_left.pos, grasp_left.quat, cfg.gripper_close_q)
-    # Lift in short vertical segments with xy pinned to the grasp point: a
-    # single 3 cm joint-space arc pulls the TCP back toward the arm mid-lift,
-    # the pad press opens and the cube slips out of the fingers.
-    n_seg = cfg.lift_segments
-    lift_step = cfg.lift_height / n_seg
-
-    def vertical_series(grasp: ArmTarget) -> list[ArmTarget]:
-        """Grasp z raised in pinned-xy steps (short joint arcs, no ratchet)."""
-        return [
-            ArmTarget(
-                (grasp.pos[0], grasp.pos[1], grasp.pos[2] + lift_step * (i + 1)),
-                grasp.quat,
-                cfg.gripper_close_q,
-            )
-            for i in range(n_seg)
-        ]
-
-    lift_lefts = vertical_series(grasp_left)
-    # lower the cube back onto the table (release happens at the grasp pose)
-    lower_lefts = list(reversed(lift_lefts))
-    lift_seg_dur = round((cfg.dur_lift / n_seg) / cfg.control_dt) * cfg.control_dt
-    # the receiver grasps the cube at the table (band 0) and lifts it alone
-    grasp_right, pre_right = _grasp_and_pregrasp(cube, receiver, 0.0, cfg, cfg.gripper_open_q)
-    squeeze_right = ArmTarget(grasp_right.pos, grasp_right.quat, cfg.gripper_close_q)
-    lift_rights = vertical_series(grasp_right)
-    home_left = homes[holder]
-    # G_settle keeps the receiver at its final lifted pose (see below), so the
-    # receiver's home pose is only used during the holder's A-D phases.
-
-    # Hover phases: swing home->pregrasp at grasp altitude sweeps the open
-    # gripper through the cube's neighbourhood and knocks the cube away, and a
-    # hover ABOVE the cube is outside this arm's workspace — so the approach
-    # is restructured as hover (backed off along the approach axis) ->
-    # horizontal pass forward beside the faces -> 2 cm forward approach.
-    hover_left = _arm_target_for_cube(
-        cube, holder, cfg.grasp_offset_y + cfg.hover_backoff, 0.0, cfg, cfg.gripper_open_q
-    )
-    hover_right = _arm_target_for_cube(
-        cube, receiver, cfg.grasp_offset_y + cfg.hover_backoff, 0.0, cfg, cfg.gripper_open_q
-    )
-
-    # TABLE-MEDIATED TRANSFER (planner fallback (b)). The link5 wrist plate of
-    # each SO-ARM101 is a ~200 mm upright mast whose collision volume hangs
-    # ~85 mm over the cube centre from its TCP (measured: ~200 N plate-plate
-    # contacts at any azimuth pair, in every transit and in the dual-grip pose
-    # itself), so an in-air simultaneous dual-grip of a 57 mm cube is
-    # geometrically impossible with the stock collision geometry. The transfer
-    # therefore goes through the table: the holder grasps, demonstrates the
-    # lift, lowers the cube back down and releases; only then (holder parked
-    # at home, plates mutually clear) does the receiver approach, grasp and
-    # lift the cube to the final height. Every wrist roll happens at home and
-    # every transit keeps the plate upright on its own side.
-    rotate_left = ArmTarget(home_left.pos, grasp_left.quat, cfg.gripper_open_q)
-    release_left = ArmTarget(grasp_left.pos, grasp_left.quat, cfg.gripper_open_q)
-    retreat_left = ArmTarget(home_left.pos, grasp_left.quat, cfg.gripper_open_q)
-    rotate_right = ArmTarget(homes[receiver].pos, grasp_right.quat, cfg.gripper_open_q)
-
-    # A: holder rotates its wrist at home, then hover -> pregrasp -> approach
-    # -> squeeze (the receiver is parked at home the whole time)
-    phases = [
-        phase("A0_holder_rotate", rotate_left, homes[receiver], cfg.dur_hover),
-        phase("A1_holder_hover", hover_left, homes[receiver], cfg.dur_hover),
-        phase("A2_holder_pregrasp", pre_left, homes[receiver], cfg.dur_pregrasp),
-        phase("A3_holder_approach", grasp_left, homes[receiver], cfg.dur_approach),
+    phases: list[Phase] = []
+    for i, tgt in enumerate(holder_descend, start=1):
+        phases.append(phase(f"A1_holder_descend_{i}", tgt, homes[RECEIVER], cfg.dur_descend_seg))
+    phases.append(
         phase(
-            "A4_holder_squeeze", squeeze_left, homes[receiver], cfg.dur_squeeze, CHECK_HOLDER_GRIP
-        ),
-    ]
-    # B: the holder lifts the cube (pinned-xy vertical segments)
-    for i, lift_tgt in enumerate(lift_lefts, start=1):
-        check = CHECK_LIFTED if i == n_seg else None
-        phases.append(phase(f"B{i}_lift", lift_tgt, homes[receiver], lift_seg_dur, check))
-    # C: the holder lowers the cube back onto the table
-    for i, lower_tgt in enumerate(lower_lefts, start=1):
-        phases.append(phase(f"C{i}_lower", lower_tgt, homes[receiver], lift_seg_dur))
-    # D: holder releases in place, retreats upright, rolls home
-    phases += [
-        phase("D_holder_release", release_left, homes[receiver], cfg.dur_release, CHECK_PLACED),
-        phase("D2_holder_retreat", retreat_left, homes[receiver], cfg.dur_hover),
-        phase("D3_holder_roll_home", home_left, homes[receiver], cfg.dur_hover),
-        # E: receiver rotates at home, then hover -> pregrasp -> approach ->
-        # squeeze (the holder is parked at home)
-        phase("E0_receiver_rotate", home_left, rotate_right, cfg.dur_hover),
-        phase("E1_receiver_hover", home_left, hover_right, cfg.dur_hover),
-        phase("E2_receiver_pregrasp", home_left, pre_right, cfg.dur_receiver_pregrasp),
-        phase("E3_receiver_approach", home_left, grasp_right, cfg.dur_approach),
+            "A2_holder_squeeze",
+            holder_close,
+            homes[RECEIVER],
+            cfg.dur_squeeze,
+            CHECK_HOLDER_GRIP,
+        )
+    )
+    for i, tgt in enumerate(receiver_descend, start=1):
+        phases.append(phase(f"B1_receiver_descend_{i}", holder_close, tgt, cfg.dur_descend_seg))
+    phases.append(
         phase(
-            "E4_receiver_squeeze", home_left, squeeze_right, cfg.dur_squeeze, CHECK_RECEIVER_GRIP
-        ),
-    ]
-    # F: the receiver lifts the cube to the final height
-    for i, lift_tgt in enumerate(lift_rights, start=1):
-        check = CHECK_LIFTED if i == n_seg else None
-        phases.append(phase(f"F{i}_receiver_lift", home_left, lift_tgt, lift_seg_dur, check))
-    # G: settle 2 s at the final lifted pose (the receiver must keep holding
-    # the cube up — sending it home here would drag the cube with it)
-    phases.append(phase("G_settle", home_left, lift_rights[-1], cfg.dur_settle))
+            "B2_receiver_squeeze",
+            holder_close,
+            receiver_close,
+            cfg.dur_squeeze,
+            CHECK_RECEIVER_GRIP,
+        )
+    )
+    phases.append(
+        phase(
+            "B3_joint_hold",
+            holder_close,
+            receiver_close,
+            cfg.dur_joint_hold,
+            CHECK_JOINT_HOLD,
+        )
+    )
+    phases.append(
+        phase(
+            "C1_holder_release",
+            holder_grasp,
+            receiver_close,
+            cfg.dur_release,
+            CHECK_HOLDER_RELEASED,
+        )
+    )
+    for i, tgt in enumerate(holder_retreat, start=1):
+        phases.append(phase(f"C2_holder_retreat_{i}", tgt, receiver_close, cfg.dur_retreat_seg))
+    for i, tgt in enumerate(receiver_lift, start=1):
+        check = CHECK_LIFTED if i == n_lift else None
+        phases.append(phase(f"D1_receiver_lift_{i}", homes[HOLDER], tgt, cfg.dur_lift_seg, check))
+    phases.append(phase("D2_settle", homes[HOLDER], receiver_lift[-1], cfg.dur_settle))
     return phases
 
 
@@ -242,7 +265,9 @@ def plan_duration_s(plan: list[Phase]) -> float:
 
 def final_success(
     *,
-    pads_touching_cube: int,  # receiver pads in contact with cubelets (0..2)
+    pads_touching_cube: int,  # receiver pads pressing the cube (0..2)
+    holder_pads_touching_cube: int,  # holder pads still on the cube (must be 0)
+    joint_hold_ticks: int,  # control ticks with both pad pairs on the cube
     cube_center: np.ndarray,
     grasp_center_z: float,
     cubelet_speed: float,
@@ -254,16 +279,22 @@ def final_success(
     cfg: Scene2Config,
     nom_center: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[bool, list[str]]:
-    """E-phase success predicate and the list of violated criteria.
+    """E0 v2 success predicate and the list of violated criteria.
 
-    Success = the cube rests in the receiver's grip: pads touching, height and
-    xy within tolerances of the grasp pose, everything at rest, the state
-    finite, torques inside their limits, no forbidden contacts and the welds
-    still holding the cubelets assembled.
+    Success = the receiver holds the lifted cube (both pads pressing), the two
+    arms held the cube simultaneously for at least ``cfg.joint_hold_min_ticks``
+    control ticks, the holder is off the cube, the cube rests at the grasp xy
+    and the (lifted) grasp height, the state is finite, the torques are inside
+    their limits, there are no forbidden contacts and the welds still keep the
+    cubelets assembled.
     """
     violations: list[str] = []
     if pads_touching_cube < 2:
         violations.append(f"receiver_grip_contacts={pads_touching_cube}")
+    if joint_hold_ticks < cfg.joint_hold_min_ticks:
+        violations.append(f"joint_hold_ticks={joint_hold_ticks}")
+    if holder_pads_touching_cube > 0:
+        violations.append(f"holder_still_touching={holder_pads_touching_cube}")
     if (
         abs(cube_center[0] - nom_center[0]) > cfg.success_xy_tol
         or abs(cube_center[1] - nom_center[1]) > cfg.success_xy_tol

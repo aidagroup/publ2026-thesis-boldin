@@ -10,14 +10,23 @@ transforms that intermediate MJCF text into the final scene:
   a fixed mount body, given an EE site on `link5_1`, position servos on the
   5 arm joints + the `right_clamp` prismatic joint, and the contact-map
   classes from `scene_config`;
+- the URDF `<visual>` meshes (dropped by `mujoco.MjSpec` 4.0.1) are re-attached
+  from the original URDF by `parse_urdf_visuals` as render-only geoms: one
+  `{side}_visual_{link}` mesh geom per link on group 2 (visible by default),
+  `contype=conaffinity=0`, so they never enter the contact map. The collision
+  geoms stay in the model but move to group 3 (hidden by MuJoCo's default
+  `geomgroup=[1,1,1,0,0,0]`), so a viewer/render shows the real hand instead of
+  the hulls while physics is unchanged;
 - the cube fragment is extracted from the committed `cube2_separate.xml`
   (bodies + welds + layer servo), with cubelet contact classes upgraded from
   the frictionless G1 probe values to grasping values, and weld strength
-  taken from `Scene2Config` (the cube asset files themselves stay untouched).
+  taken from `Scene2Config` (the cube asset files themselves stay untouched);
+- the stand the cube sits on (a box in the middle of the tabletop, top at
+  `Scene2Config.stand_top_z`) is added as a static world geom.
 
 Contact map (contype/conaffinity bits, see `scene_config`): cubelets do not
 collide with each other; arm geoms never collide with their own arm; fingers
-collide with the cube, the table and the other arm's structure.
+collide with the cube, the table/stand and the other arm's structure.
 """
 
 from __future__ import annotations
@@ -49,6 +58,15 @@ SCENE_FILENAME = "scene2.xml"
 # Relative to callosum/experiments/bicube/assets/ (where scene2.xml lives).
 ARM_MESHDIR = "../../../assets/so101_parallel_gripper"
 CUBE_TEXTUREDIR = "../../../assets/rubik2"
+# Upstream STLs are in millimetres (the URDF sets this scale on every mesh).
+URDF_MESH_SCALE = "0.001 0.001 0.001"
+# The URDF root link, whose collision geom `MjSpec` puts directly in worldbody
+# (there is no body element for it; our mount body is its frame).
+ROOT_LINK = "base_link"
+
+# URDF link -> (visual mesh file relative to the asset root, visual xyz in the
+# link frame), see `parse_urdf_visuals`.
+VisualMap = dict[str, tuple[str, tuple[float, float, float]]]
 
 # URDF collision-mesh geoms arrive unnamed; they are identified by their mesh.
 _FINGER_GEOMS = frozenset({"clamp_1_pad", "clamp_1_finger", "clamp_2_pad", "clamp_2_finger"})
@@ -84,6 +102,59 @@ _SIDE_CONTACT: dict[str, tuple[int, int, int, int, str]] = {
 def default_scene_path() -> pathlib.Path:
     """Path of the committed scene MJCF."""
     return pathlib.Path(__file__).resolve().parent / "assets" / SCENE_FILENAME
+
+
+def default_urdf_path() -> pathlib.Path:
+    """Path of the vendored SO-101 URDF (the source of the render-only visuals)."""
+    return (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "assets"
+        / "so101_parallel_gripper"
+        / "so101_parallel_gripper.urdf"
+    )
+
+
+def parse_urdf_visuals(urdf_path: pathlib.Path | str) -> VisualMap:
+    """Collect the per-link `<visual>` meshes from the URDF (pure `xml.etree`).
+
+    `mujoco.MjSpec.from_file` imports only the collision geometry of a URDF
+    (MuJoCo 4.0.1 drops every `<visual>` element), so the render meshes of the
+    real hand have to be re-attached by hand. Returns, for every link that has
+    a visual mesh, `{link: (mesh filename, (x, y, z) visual origin)}`; the mesh
+    filename is kept exactly as the URDF writes it (relative to the asset root,
+    which is the scene's `meshdir`).
+
+    The upstream visual origins are pure translations (rpy == 0); a non-zero
+    rotation raises instead of silently placing the mesh wrongly.
+    """
+    root = ET.parse(urdf_path).getroot()
+    visuals: VisualMap = {}
+    for link in root.iter("link"):
+        name = link.get("name")
+        visual = link.find("visual")
+        if not name or visual is None:
+            continue
+        mesh = visual.find("geometry/mesh")
+        if mesh is None:
+            raise ValueError(f"URDF link {name!r} has a visual without a mesh")
+        filename = mesh.get("filename")
+        if not filename:
+            raise ValueError(f"URDF visual mesh of link {name!r} has no filename")
+        origin = visual.find("origin")
+        xyz = (0.0, 0.0, 0.0)
+        rpy = (0.0, 0.0, 0.0)
+        if origin is not None:
+            xyz = tuple(float(v) for v in origin.get("xyz", "0 0 0").split())
+            rpy = tuple(float(v) for v in origin.get("rpy", "0 0 0").split())
+        if len(xyz) != 3 or len(rpy) != 3:
+            raise ValueError(f"URDF visual origin of link {name!r} is not 3-3")
+        if any(rpy):
+            raise ValueError(
+                f"URDF visual origin of link {name!r} has a rotation {rpy}; only "
+                "translation-only visual origins are supported"
+            )
+        visuals[name] = (filename, xyz)
+    return visuals
 
 
 def _fmt(value: float) -> str:
@@ -162,13 +233,17 @@ def grasp_quat_world(side: str, yaw_rad: float, tilt_rad: float, azimuth_rad: fl
 
 
 def _transform_arm(
-    urdf_mjcf: ET.Element, cfg: Scene2Config, side: str
+    urdf_mjcf: ET.Element, cfg: Scene2Config, side: str, visuals: VisualMap
 ) -> dict[str, list[ET.Element]]:
     """Turn the imported URDF MJCF into one prefixed, mounted arm fragment.
 
-    Returns the mount body element plus the shared mesh assets, position
-    actuators and the gripper-couple equality (all to be merged into the scene
-    document). The input element is not mutated.
+    `visuals` is the `parse_urdf_visuals` map of the same URDF: one render-only
+    mesh geom (group 2, `contype=conaffinity=0`) is added to every link body,
+    while the imported collision geoms are moved to group 3 (hidden).
+
+    Returns the mount body element plus the shared mesh assets (collision and
+    visual), position actuators and the gripper-couple equality (all to be
+    merged into the scene document). The input element is not mutated.
     """
     urdf_mjcf = copy.deepcopy(urdf_mjcf)
     struct_contype, struct_conaffinity, finger_contype, finger_conaffinity, tint = _SIDE_CONTACT[
@@ -212,6 +287,10 @@ def _transform_arm(
             raise ValueError(f"unidentified geom in arm fragment: {ET.tostring(geom)!r}")
         geom.set("contype", str(finger_contype if is_finger else struct_contype))
         geom.set("conaffinity", str(finger_conaffinity if is_finger else struct_conaffinity))
+        # The imported geoms are the collision hulls; the real hand is rendered
+        # from the full-resolution visual meshes below. Group 3 is hidden by
+        # MuJoCo's default geomgroup, group 2 (visuals) stays visible.
+        geom.set("group", "3")
         geom.set("rgba", tint)
         if is_finger:
             if name.endswith("pad"):
@@ -229,6 +308,39 @@ def _transform_arm(
             # (see scene_config.finger_solref).
             geom.set("solref", _fmt_seq(np.asarray(cfg.finger_solref)))
             geom.set("solimp", _fmt_seq(np.asarray(cfg.finger_solimp)))
+
+    # Render-only visuals: the URDF <visual> meshes that MjSpec drops, attached
+    # to the same link bodies as the collision geoms. Group 2 is visible by
+    # default; contype/conaffinity 0 keeps them out of the contact map.
+    visual_meshes: list[ET.Element] = []
+    for link, (mesh_file, xyz) in visuals.items():
+        body = mount.find(f".//body[@name='{prefix}{link}']")
+        if body is None and link == ROOT_LINK:
+            # MjSpec emits the root link's geom directly in worldbody (no body
+            # element); our mount body is exactly the root link frame.
+            body = mount
+        if body is None:
+            raise ValueError(f"arm fragment has no body for visual link {prefix}{link}")
+        ET.SubElement(
+            body,
+            "geom",
+            {
+                "name": f"{prefix}visual_{link}",
+                "type": "mesh",
+                "mesh": f"visual_{link}",
+                "pos": _fmt_seq(xyz),
+                "group": "2",
+                "contype": "0",
+                "conaffinity": "0",
+                "rgba": tint,
+            },
+        )
+        visual_meshes.append(
+            ET.Element(
+                "mesh",
+                {"name": f"visual_{link}", "file": mesh_file, "scale": URDF_MESH_SCALE},
+            )
+        )
 
     # EE site on the wrist (link5_1): the TCP whose pose the oracle commands.
     wrist = mount.find(f".//body[@name='{prefix}link5_1']")
@@ -283,7 +395,13 @@ def _transform_arm(
             equalities.append(child)
 
     meshes = [copy.deepcopy(m) for asset_el in urdf_mjcf.findall("asset") for m in asset_el]
-    return {"body": mount, "meshes": meshes, "actuators": actuators, "equalities": equalities}
+    return {
+        "body": mount,
+        "meshes": meshes,
+        "visual_meshes": visual_meshes,
+        "actuators": actuators,
+        "equalities": equalities,
+    }
 
 
 def _extract_cube(cfg: Scene2Config) -> dict[str, list[ET.Element]]:
@@ -338,15 +456,31 @@ def _extract_cube(cfg: Scene2Config) -> dict[str, list[ET.Element]]:
     }
 
 
-def build_scene_xml(cfg: Scene2Config, urdf_mjcf: str | ET.Element) -> str:
+def build_scene_xml(
+    cfg: Scene2Config,
+    urdf_mjcf: str | ET.Element,
+    urdf_path: pathlib.Path | str | None = None,
+) -> str:
     """Assemble the full scene MJCF text from an imported-URDF MJCF document.
 
     ``urdf_mjcf`` is the MuJoCo-format conversion of the SO-101 URDF (produced
     by ``MjSpec.from_file(...).to_xml()`` in the build script); it may be given
     as text or as a parsed Element.
+
+    ``urdf_path`` is the URDF that was imported; its ``<visual>`` meshes are
+    re-attached as render-only geoms (group 2), because MjSpec drops them.
+    Defaults to the vendored `default_urdf_path()`.
+
+    Geometry added here (all from `Scene2Config`, so a config override needs a
+    regeneration of the committed asset): the cube stand (static box on the
+    tabletop, top at `cfg.stand_top_z`) and, per arm, 8 visual mesh geoms.
+    Contact map and physics are unaffected by the visual geoms.
     """
     if isinstance(urdf_mjcf, str):
         urdf_mjcf = ET.fromstring(urdf_mjcf)
+    if urdf_path is None:
+        urdf_path = default_urdf_path()
+    visuals = parse_urdf_visuals(urdf_path)
     cube = _extract_cube(cfg)
 
     root = ET.Element("mujoco", {"model": SCENE_MODEL_NAME})
@@ -406,6 +540,25 @@ def build_scene_xml(cfg: Scene2Config, urdf_mjcf: str | ET.Element) -> str:
             ),
         },
     )
+    # Cube stand: a static box in the middle of the tabletop that brings the
+    # cube centre to the arms' shoulder height (cfg.cube_center_z), so the
+    # horizontal side grasp of E0 v2 is reachable. Same contact class as the
+    # table (world: arms, fingers and the cube touch it).
+    ET.SubElement(
+        world,
+        "geom",
+        {
+            "name": "stand",
+            "type": "box",
+            "size": _fmt_seq((cfg.stand_half_xy, cfg.stand_half_xy, cfg.stand_height / 2.0)),
+            "pos": f"0 0 {_fmt(cfg.table_top_z + cfg.stand_height / 2.0)}",
+            "rgba": "0.55 0.55 0.55 1",
+            "contype": str(CONT_WORLD),
+            "conaffinity": str(
+                CONT_LEFT_ARM | CONT_RIGHT_ARM | CONT_LEFT_FINGER | CONT_RIGHT_FINGER | CONT_CUBE
+            ),
+        },
+    )
 
     # Arms: each base sits at its approach azimuth from the cube centre with
     # the mount yawed so the arm faces the centre (mount yaw = azimuth - 90
@@ -414,7 +567,7 @@ def build_scene_xml(cfg: Scene2Config, urdf_mjcf: str | ET.Element) -> str:
     equality = ET.SubElement(root, "equality")
     actuator = ET.SubElement(root, "actuator")
     for side in SIDES:
-        fragment = _transform_arm(urdf_mjcf, cfg, side)
+        fragment = _transform_arm(urdf_mjcf, cfg, side, visuals)
         body = fragment["body"]
         body.set("name", f"{side}_base_link")
         alpha = cfg.azimuth_rad(side)
@@ -435,7 +588,10 @@ def build_scene_xml(cfg: Scene2Config, urdf_mjcf: str | ET.Element) -> str:
         )
         world.append(body)
         if side == "left":
-            for mesh in fragment["meshes"]:  # meshes are shared, add once
+            # collision and visual meshes are shared by both arms, add once
+            for mesh in fragment["meshes"]:
+                asset.append(mesh)
+            for mesh in fragment["visual_meshes"]:
                 asset.append(mesh)
         for eq in fragment["equalities"]:
             equality.append(eq)

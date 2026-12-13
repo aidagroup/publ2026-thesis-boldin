@@ -1,445 +1,390 @@
-"""Instrumented single-episode diagnostic for the E0 grasp/lift failure.
+"""Instrumented single-episode diagnostic for the E0 v2 joint hold and handover.
 
-Runs full E0 episodes with per-control-tick telemetry of the holder gripper:
-master/slave jaw joint positions, gripper actuator force, per-pad cube
-contacts (count, normal force, contact-normal alignment with the site closing
-axis) and the pad-face-to-cube-face gap along the site x axis. Prints a compact
-time series around the squeeze (A) and lift (B) phases plus per-phase min/max
-summaries, so the one-sided-press / jaw-drag failure mode can be localised.
+Runs full oracle episodes on the gate-physics scene and prints, per sampled
+control tick, the telemetry of BOTH grippers: jaw joint/actuator state, per-pad
+cube contacts (count, normal force, penetration, slip), the arm tracking error,
+the simultaneous-hold accounting (`joint_hold_ticks` / current streak) and the
+hand-to-hand clearances (pads, clamps, wrist plates). A phase-end snapshot is
+printed for every phase, so a failing check can be localised to a phase.
+
+The instrumentation wraps `env.run_episode` (it never re-implements the
+execution loop): `env._mj.mj_step` is sampled between physics steps,
+`env._phase_check` marks phase ends, and `env.reset` separates the settle steps
+from the episode ticks. The env's own joint-hold counter is compared with the
+independently counted one at the end.
 
 Knobs mirror smoke_e0.py. Run on the pod (repo root):
 
-    PYTHONPATH=. python scripts/experiments/bicube/diag_e0.py \
-        --tilt-deg 85 --grasp-z-offset-mm -12 --lift-mm 30 \
-        --pad-friction 3.0 --gripper-kp 2000 --arm-kp 3000
+    PYTHONPATH=. python scripts/experiments/bicube/diag_e0.py --episodes 1 --seed0 1
 """
 
 from __future__ import annotations
 
 import argparse
 import math
-import pathlib
 import sys
 import time
 
 import numpy as np
 
-from callosum.experiments.bicube import ik, oracle
+from callosum.experiments.bicube import ik
 from callosum.experiments.bicube.config import BiCubeConfig
-from callosum.experiments.bicube.env2 import TwoArmCubeEnv
-from callosum.experiments.bicube.scene_config import (
-    CONT_CUBE,
-    CONT_LEFT_ARM,
-    CONT_RIGHT_ARM,
-    Scene2Config,
+from callosum.experiments.bicube.e0_config import (
+    add_scene_overrides,
+    cfg_from_args,
+    episode_env,
 )
-from callosum.experiments.bicube.scene_xml import default_scene_path
+from callosum.experiments.bicube.scene_config import CONT_CUBE
+
+_PAD_NAMES = ("clamp_1_pad", "clamp_2_pad")
+_FINGER_NAMES = ("clamp_1_finger", "clamp_2_finger")
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--episodes", type=int, default=1)
-    p.add_argument("--seed0", type=int, default=1)
-    p.add_argument("--arm-dist", type=float, default=None)
-    p.add_argument("--grasp-z-offset-mm", type=float, default=None)
-    p.add_argument("--close-clearance-mm", type=float, default=None)
-    p.add_argument("--tilt-deg", type=float, default=None)
-    p.add_argument("--tilt-right-deg", type=float, default=None)
-    p.add_argument("--lift-mm", type=float, default=None)
-    p.add_argument("--pad-friction", type=float, default=None)
-    p.add_argument("--gripper-kp", type=float, default=None)
-    p.add_argument("--arm-kp", type=float, default=None)
-    p.add_argument("--yaw-jitter-deg", type=float, default=None)
-    p.add_argument("--print-every", type=int, default=5, help="print every Nth control tick")
-    p.add_argument(
+    """CLI: episode count/seed, telemetry verbosity and shared E0 overrides."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--episodes", type=int, default=1)
+    parser.add_argument("--seed0", type=int, default=1)
+    parser.add_argument("--print-every", type=int, default=5, help="print every Nth control tick")
+    parser.add_argument(
         "--phases",
         type=str,
-        default="A4,B3,D,E4,F3",
-        help="comma-separated phase-name prefixes to print ticks for",
+        default="A2,B2,B3,C1,C2,D1,D2",
+        help="comma-separated phase-name prefixes whose ticks are printed",
     )
-    return p.parse_args()
+    add_scene_overrides(parser)
+    return parser.parse_args()
 
 
-def kwargs_from_args(args: argparse.Namespace) -> dict:
-    """Scene2Config overrides from CLI knobs (same mapping as smoke_e0.py)."""
-    kw: dict = {}
-    if args.arm_dist is not None:
-        kw["arm_dist"] = args.arm_dist
-    if args.grasp_z_offset_mm is not None:
-        kw["grasp_z_offset"] = args.grasp_z_offset_mm / 1000.0
-    if args.close_clearance_mm is not None:
-        kw["close_q_clearance"] = args.close_clearance_mm / 1000.0
-    if args.tilt_deg is not None:
-        kw["grasp_tilt_rad"] = math.radians(args.tilt_deg)
-    if args.tilt_right_deg is not None:
-        kw["receiver_tilt_rad"] = math.radians(args.tilt_right_deg)
-    if args.lift_mm is not None:
-        kw["lift_height"] = args.lift_mm / 1000.0
-    if args.pad_friction is not None:
-        kw["finger_friction"] = args.pad_friction
-    if args.gripper_kp is not None:
-        kw["gripper_kp"] = args.gripper_kp
-    if args.arm_kp is not None:
-        kw["arm_kp"] = args.arm_kp
-    if args.yaw_jitter_deg is not None:
-        kw["cube_jitter_yaw_deg"] = args.yaw_jitter_deg
-    return kw
+def _mj_geom_distance(env, geom1: int, geom2: int, distmax: float = 0.2) -> float | None:
+    """Signed distance between two geoms in mm (None when the API is unavailable)."""
+    try:
+        distance = env._mj.mj_geomDistance(env.model, env.data, geom1, geom2, distmax, None)
+    except AttributeError:  # pragma: no cover — mujoco < 3.3 has no geom distance
+        return None
+    return 1000.0 * float(distance)
 
 
-def build_env(args: argparse.Namespace) -> TwoArmCubeEnv:
-    kw = kwargs_from_args(args)
-    cfg = Scene2Config(**kw)
-    xml_path = None
-    if args.pad_friction is not None or args.gripper_kp is not None or args.arm_kp is not None:
-        import mujoco
-
-        repo_root = pathlib.Path(__file__).resolve().parents[3]
-        urdf = (
-            repo_root
-            / "callosum"
-            / "assets"
-            / "so101_parallel_gripper"
-            / "so101_parallel_gripper.urdf"
-        )
-        spec = mujoco.MjSpec.from_file(str(urdf))
-        from callosum.experiments.bicube.scene_xml import build_scene_xml
-
-        xml_path = default_scene_path().with_name("scene2_diag.xml")
-        xml_path.write_text(build_scene_xml(cfg, spec.to_xml()))
-    env = TwoArmCubeEnv(cfg=cfg, xml_path=xml_path)
-    if xml_path is not None:
-        xml_path.unlink()
-    return env
+def _body_collision_geoms(env, body_name: str) -> list[int]:
+    """All collision-class geoms of a body (visual render-only geoms are skipped)."""
+    body_id = int(env._mj.mj_name2id(env.model, env._mj.mjtObj.mjOBJ_BODY, body_name))
+    if body_id < 0:
+        return []
+    geoms = []
+    for geom_id in range(env.model.ngeom):
+        if int(env.model.geom_bodyid[geom_id]) == body_id and int(env.model.geom_contype[geom_id]):
+            geoms.append(geom_id)
+    return geoms
 
 
 class GripperProbe:
     """Per-tick telemetry of one arm's gripper (jaws, actuator, pad contacts)."""
 
-    def __init__(self, env: TwoArmCubeEnv, side: str) -> None:
-        import mujoco
-
-        self.mj = mujoco
-        m = env.model
+    def __init__(self, env, side: str) -> None:
+        mujoco = env._mj
+        model = env.model
         self.side = side
-        self.site = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, f"{side}_ee"))
-        self.master_jid = int(
-            mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{side}_right_clamp")
-        )
-        self.slave_jid = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{side}_left_clamp"))
-        self.master_qadr = int(m.jnt_qposadr[self.master_jid])
-        self.slave_qadr = int(m.jnt_qposadr[self.slave_jid])
+        self.site = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"{side}_ee"))
         self.act = int(env._gripper_act[side])
-        self.pads = list(env._pad_geoms[side])  # [jaw1 (master), jaw2 (slave)]
-        self.pad_half_x = [float(m.geom_size[g][0]) for g in self.pads]
-        # finger-body geoms of the same jaws (they also touch the cube)
-        self.finger_geoms = []
-        for j in (1, 2):
-            gid = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"{side}_clamp_{j}_finger"))
-            if gid >= 0:
-                self.finger_geoms.append(gid)
-        # struct (non-finger) geoms of this side, for contact dumping
-        self.side_body_prefix = f"{side}_"
-        self.struct_geoms = [
-            int(g)
-            for g in range(m.ngeom)
-            if m.geom_contype[g] in (CONT_LEFT_ARM, CONT_RIGHT_ARM)
-            and (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, int(g)) or "").startswith(side)
+        self.pads = list(env._pad_geoms[side])
+        self.pad_half_x = [float(env.model.geom_size[g][0]) for g in self.pads]
+        self.finger_geoms = [
+            int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"{side}_{name}"))
+            for name in _FINGER_NAMES
         ]
-        self.cube_root = int(env._cube_root)
-        self.half = BiCubeConfig().pitch
+        self.finger_geoms = [g for g in self.finger_geoms if g >= 0]
         self.arm_act = [(env._arm_act[(side, j)], j) for j in range(5)]
         self.jnt_names = list(ik.ARM_JOINT_NAMES[:5])
-        eq = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_EQUALITY, f"{side}_couple"))
-        self.eq_solref = np.asarray(m.eq_solref[eq]).copy()
-        self.eq_solimp = np.asarray(m.eq_solimp[eq]).copy()
+        self.cube_root = int(env._cube_root)
+        self.half = BiCubeConfig().pitch
+        self.pad_cross_geoms = list(self.pads)
+        self.link5_geoms = _body_collision_geoms(env, f"{side}_link5_1")
 
-    def sample(self, env: TwoArmCubeEnv) -> dict:
-        d, m = env.data, env.model
-        xhat = np.asarray(d.site_xmat[self.site]).reshape(3, 3)[:, 0]
-        cube_c = np.asarray(d.xpos[self.cube_root], dtype=float)
+    def sample(self, env) -> dict:
+        """One snapshot of this gripper: pads, actuator, tracking and contacts."""
+        mujoco = env._mj
+        data, model = env.data, env.model
+        xhat = np.asarray(data.site_xmat[self.site]).reshape(3, 3)[:, 0]
+        cube_c = np.asarray(data.xpos[self.cube_root], dtype=float)
         cube_proj = float(cube_c @ xhat)
         pads = []
-        for j, (gid, hx) in enumerate(zip(self.pads, self.pad_half_x)):
-            Rg = np.asarray(d.geom_xmat[gid]).reshape(3, 3)
-            # inner face: jaw1 (master, +x side) inner face faces -x, jaw2's +x
+        for j, (gid, half_x) in enumerate(zip(self.pads, self.pad_half_x, strict=True)):
+            rot = np.asarray(data.geom_xmat[gid]).reshape(3, 3)
+            # jaw1 (master) sits on +x_site, jaw2 (slave) on -x_site: the inner
+            # face of jaw1 looks towards -x, jaw2's towards +x
             sign = -1.0 if j == 0 else 1.0
-            face = np.asarray(d.geom_xpos[gid], dtype=float) + sign * hx * Rg[:, 0]
+            face = np.asarray(data.geom_xpos[gid], dtype=float) + sign * half_x * rot[:, 0]
             proj = float(face @ xhat)
-            # penetration: >0 = pad face inside the cube's face plane
-            pen = (cube_proj + self.half - proj) if j == 0 else (proj - cube_proj + self.half)
-            f_norm = 0.0
-            f_z = 0.0
-            align = 0.0
+            penetration = (
+                (cube_proj + self.half - proj) if j == 0 else (proj - cube_proj + self.half)
+            )
             n_con = 0
-            slip_v = 0.0
-            n_z = 0.0
+            force_n = 0.0
+            align = 0.0
+            slip = 0.0
             bodies: list[str] = []
-            jacp1 = np.zeros((3, m.nv))
-            jacp2 = np.zeros((3, m.nv))
-            for i in range(d.ncon):
-                con = d.contact[i]
-                other = -1
-                if int(con.geom1) == gid:
-                    other = int(con.geom2)
-                elif int(con.geom2) == gid:
-                    other = int(con.geom1)
-                if other < 0 or int(m.geom_contype[other]) != CONT_CUBE:
+            jac_pad = np.zeros((3, model.nv))
+            jac_other = np.zeros((3, model.nv))
+            for i in range(data.ncon):
+                contact = data.contact[i]
+                if int(contact.geom1) == gid:
+                    other = int(contact.geom2)
+                elif int(contact.geom2) == gid:
+                    other = int(contact.geom1)
+                else:
+                    continue
+                if int(model.geom_contype[other]) != CONT_CUBE:
                     continue
                 n_con += 1
-                f6 = np.zeros(6)
-                self.mj.mj_contactForce(m, d, i, f6)
-                f_norm += float(f6[0])
-                # world-frame force of this contact: frame rows = (n, t1, t2)
-                fr = np.asarray(con.frame, dtype=float).reshape(3, 3)
-                fw = fr.T @ np.asarray(f6[:3], dtype=float)
-                f_z += float(fw[2])
-                normal = np.asarray(con.frame[:3], dtype=float)
+                force6 = np.zeros(6)
+                mujoco.mj_contactForce(model, data, i, force6)
+                force_n += float(force6[0])
+                normal = np.asarray(contact.frame[:3], dtype=float)
                 align = max(align, float(abs(normal @ xhat)))
-                # vertical component of the normal pressure (wedge detector)
-                n_z += float(f6[0] * normal[2])
-                # tangential slip speed of the cube body relative to the pad
-                self.mj.mj_jac(m, d, jacp1, None, np.asarray(con.pos), int(m.geom_bodyid[gid]))
-                self.mj.mj_jac(m, d, jacp2, None, np.asarray(con.pos), int(m.geom_bodyid[other]))
-                rel = jacp2 @ d.qvel - jacp1 @ d.qvel
-                slip_v = max(slip_v, float(np.linalg.norm(rel - (rel @ normal) * normal)))
-                name = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_BODY, int(m.geom_bodyid[other]))
+                mujoco.mj_jac(
+                    model, data, jac_pad, None, np.asarray(contact.pos), int(model.geom_bodyid[gid])
+                )
+                mujoco.mj_jac(
+                    model,
+                    data,
+                    jac_other,
+                    None,
+                    np.asarray(contact.pos),
+                    int(model.geom_bodyid[other]),
+                )
+                rel = jac_other @ data.qvel - jac_pad @ data.qvel
+                slip = max(slip, float(np.linalg.norm(rel - (rel @ normal) * normal)))
+                name = mujoco.mj_id2name(
+                    model, mujoco.mjtObj.mjOBJ_BODY, int(model.geom_bodyid[other])
+                )
                 if name and name not in bodies:
                     bodies.append(name)
             pads.append(
                 {
                     "n": n_con,
-                    "f": f_norm,
-                    "fz": f_z,
-                    "pen_mm": 1000.0 * float(pen),
+                    "f": force_n,
+                    "pen_mm": 1000.0 * float(penetration),
                     "align": align,
-                    "slip": slip_v,
-                    "nz": n_z,
+                    "slip": slip,
                     "bodies": ",".join(b.split("_")[-1] for b in bodies) or "-",
                 }
             )
-        site_z = float(d.site_xpos[self.site][2])
-        pad_z = 0.5 * (float(d.geom_xpos[self.pads[0]][2]) + float(d.geom_xpos[self.pads[1]][2]))
-        site_xy = np.asarray(d.site_xpos[self.site][:2], dtype=float)
-        cube_xy = cube_c[:2] - site_xy
-        act_f = float(d.actuator_force[self.act])
-        ctrl = 1000.0 * float(d.ctrl[self.act])
-        # arm tracking: worst |qpos - ctrl| over the 5 arm servos + limits hit
-        jerr = 0.0
-        jname = "-"
+        actuator_force = float(data.actuator_force[self.act])
+        tracking = 0.0
+        worst_joint = "-"
         at_limit = 0
-        for aid, j in self.arm_act:
-            qadr = int(m.jnt_qposadr[int(m.actuator_trnid[aid, 0])])
-            err = abs(float(d.qpos[qadr]) - float(d.ctrl[aid]))
-            if err > jerr:
-                jerr = err
-                jname = self.jnt_names[j]
-            jid = int(m.actuator_trnid[aid, 0])
-            lo, hi = m.jnt_range[jid]
-            qv = float(d.qpos[qadr])
-            if qv <= lo + 1e-4 or qv >= hi - 1e-4:
+        for actuator, joint_index in self.arm_act:
+            qadr = int(model.jnt_qposadr[int(model.actuator_trnid[actuator, 0])])
+            error = abs(float(data.qpos[qadr]) - float(data.ctrl[actuator]))
+            if error > tracking:
+                tracking = error
+                worst_joint = self.jnt_names[joint_index]
+            joint_id = int(model.actuator_trnid[actuator, 0])
+            lo, hi = model.jnt_range[joint_id]
+            q = float(data.qpos[qadr])
+            if q <= lo + 1e-4 or q >= hi - 1e-4:
                 at_limit += 1
-        # contacts of this side's struct geoms (what blocks the arm) plus any
-        # high-force contact anywhere (nothing may hide from the dump)
-        side_hits: list[str] = []
-        big: list[str] = []
-        aabb_dumped = getattr(self, "_aabb_dumped", False)
-        for i in range(d.ncon):
-            con = d.contact[i]
-            g1, g2 = int(con.geom1), int(con.geom2)
-            n1 = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, g1) or "?"
-            n2 = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, g2) or "?"
-            hit = None
-            if g1 in self.struct_geoms and not n2.startswith(self.side_body_prefix):
-                hit = (n1, n2)
-            elif g2 in self.struct_geoms and not n1.startswith(self.side_body_prefix):
-                hit = (n2, n1)
-            if hit is not None:
-                f6 = np.zeros(6)
-                self.mj.mj_contactForce(m, d, i, f6)
-                p = np.asarray(con.pos, dtype=float) * 1000.0
-                label = f"{hit[0]}x{hit[1]}={f6[0]:.0f}N@({p[0]:.0f},{p[1]:.0f},{p[2]:.0f})mm"
-                if label not in side_hits:
-                    side_hits.append(label)
-                big.append(f"{n1}x{n2}={f6[0]:.0f}N")
-                if not aabb_dumped:
-                    aabb_dumped = True
-                    for gid in (g1, g2):
-                        bid = int(m.geom_bodyid[gid])
-                        c = np.asarray(d.xpos[bid], dtype=float) * 1000.0
-                        rb = 1000.0 * float(m.geom_rbound[gid])
-                        bn = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_BODY, bid)
-                        side_hits.append(
-                            f"AABB {bn}: center ({c[0]:.0f},{c[1]:.0f},{c[2]:.0f}) r={rb:.0f}mm"
-                        )
-        self._aabb_dumped = aabb_dumped
-        for i in range(d.ncon):
-            con = d.contact[i]
-            g1, g2 = int(con.geom1), int(con.geom2)
-            n1 = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, g1) or "?"
-            n2 = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, g2) or "?"
-            f6 = np.zeros(6)
-            self.mj.mj_contactForce(m, d, i, f6)
-            if float(f6[0]) > 1.0:
-                label = f"ANY {n1}x{n2}={f6[0]:.0f}N"
-                if label not in big:
-                    big.append(label)
-        self._big = " ".join(big[:4]) or "-"
-        # finger-body contacts: with the cube (force sums) and with the world
-        # (the finger tips may reach the tabletop at the grasp band)
-        ff_norm = ff_z = 0.0
-        finger_world = []
-        for gid in self.finger_geoms:
-            for i in range(d.ncon):
-                con = d.contact[i]
-                other = -1
-                if int(con.geom1) == gid:
-                    other = int(con.geom2)
-                elif int(con.geom2) == gid:
-                    other = int(con.geom1)
-                if other < 0:
-                    continue
-                if int(m.geom_contype[other]) != CONT_CUBE:
-                    oname = self.mj.mj_id2name(m, self.mj.mjtObj.mjOBJ_GEOM, other) or "?"
-                    f6 = np.zeros(6)
-                    self.mj.mj_contactForce(m, d, i, f6)
-                    if float(f6[0]) > 1.0:
-                        finger_world.append(f"{oname.split('_')[-1]}:{f6[0]:.0f}N")
-                    continue
-                f6 = np.zeros(6)
-                self.mj.mj_contactForce(m, d, i, f6)
-                ff_norm += float(f6[0])
-                fr = np.asarray(con.frame, dtype=float).reshape(3, 3)
-                ff_z += float((fr.T @ np.asarray(f6[:3], dtype=float))[2])
+        foreign: list[str] = []
+        for i in range(data.ncon):
+            contact = data.contact[i]
+            force6 = np.zeros(6)
+            mujoco.mj_contactForce(model, data, i, force6)
+            name1 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom1) or "?"
+            name2 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom2) or "?"
+            if float(force6[0]) > 1.0 and (
+                name1.startswith(self.side) or name2.startswith(self.side)
+            ):
+                label = f"{name1}x{name2}={force6[0]:.0f}N"
+                if label not in foreign:
+                    foreign.append(label)
         return {
-            "tcp_mm": 1000.0 * (site_z - float(env._cube_center_nominal[2])),
-            "pad_mm": 1000.0 * (pad_z - float(env._cube_center_nominal[2])),
-            "cube_dz_mm": 1000.0 * float(cube_c[2] - env._cube_center_nominal[2]),
-            "fin_n": ff_norm,
-            "fin_z": ff_z,
-            "fworld": " ".join(finger_world[:3]) or "-",
-            "cxy": (1000.0 * float(cube_xy[0]), 1000.0 * float(cube_xy[1])),
-            "act_f": act_f,
-            "ctrl_mm": ctrl,
-            "jerr_mm": 1000.0 * jerr,
-            "jname": jname,
-            "at_limit": at_limit,
-            "hits": " ".join(side_hits[:3]) or "-",
-            "big": self._big,
             "pads": pads,
+            "act_f": actuator_force,
+            "ctrl_mm": 1000.0 * float(data.ctrl[self.act]),
+            "jerr_mm": 1000.0 * tracking,
+            "jname": worst_joint,
+            "at_limit": at_limit,
+            "tcp_z": float(data.site_xpos[self.site][2]),
+            "foreign": " ".join(foreign[:2]) or "-",
         }
 
-    def header(self) -> str:
-        return (
-            f"{'phase':>20} {'t':>5} {'pen1':>7} {'f1':>6} {'fz1':>6} {'a1':>4} {'s1':>5} "
-            f"{'pen2':>7} {'f2':>6} {'fz2':>6} {'a2':>4} {'s2':>5} "
-            f"{'finN':>6} {'finZ':>6} {'tcp':>7} {'padz':>7} {'dz':>7} "
-            f"{'jerr':>6} {'joint':>16} {'lim':>4}"
-        )
 
-    def row(self, s: dict, phase: str, t: float) -> str:
-        p1, p2 = s["pads"]
-        return (
-            f"{phase:>20} {t:>5.2f} {p1['pen_mm']:>7.2f} {p1['f']:>6.2f} {p1['fz']:>6.2f} "
-            f"{p1['align']:>4.2f} {p1['slip']:>5.0f} "
-            f"{p2['pen_mm']:>7.2f} {p2['f']:>6.2f} {p2['fz']:>6.2f} {p2['align']:>4.2f} "
-            f"{p2['slip']:>5.0f} "
-            f"{s['fin_n']:>6.2f} {s['fin_z']:>6.2f} "
-            f"{s['tcp_mm']:>7.2f} {s['pad_mm']:>7.2f} {s['cube_dz_mm']:>7.2f} "
-            f"{s['cxy'][0]:>6.1f} {s['cxy'][1]:>6.1f} "
-            f"{s['act_f']:>6.2f} {s['ctrl_mm']:>6.2f} "
-            f"{s['jerr_mm']:>6.1f} {s['jname']:>16} {s['at_limit']:>4d} {s['fworld']:>24}  {s['hits']} | {s['big']}"
-        )
+def hand_hand_gaps(env, left: GripperProbe, right: GripperProbe) -> dict[str, float | None]:
+    """Min signed hand-to-hand distances (mm) for pads, clamp links and wrist plates."""
+
+    def min_distance(geoms_a: list[int], geoms_b: list[int]) -> float | None:
+        best = None
+        for ga in geoms_a:
+            for gb in geoms_b:
+                distance = _mj_geom_distance(env, ga, gb)
+                if distance is None:
+                    return None
+                best = distance if best is None else min(best, distance)
+        return best
+
+    return {
+        "pad": min_distance(left.pad_cross_geoms, right.pad_cross_geoms),
+        "clamp": min_distance(left.finger_geoms, right.finger_geoms),
+        "link5": min_distance(left.link5_geoms, right.link5_geoms),
+    }
 
 
-def run_instrumented(
-    env: TwoArmCubeEnv, holder: GripperProbe, receiver: GripperProbe, plan, seed: int, args
-) -> None:
-    """Copy of TwoArmCubeEnv.run_episode with per-tick gripper telemetry.
+def _phase_starts(plan, control_dt: float) -> list[tuple[int, str]]:
+    """(first control tick, phase name) pairs of the plan."""
+    starts: list[tuple[int, str]] = []
+    tick = 1
+    for phase in plan:
+        starts.append((tick, phase.name))
+        tick += max(1, round(phase.duration_s / control_dt))
+    return starts
 
-    A-D phases print the holder; E/F/G phases print the receiver.
-    """
+
+def _phase_at(tick: int, starts: list[tuple[int, str]]) -> str:
+    """Phase name owning the given 1-based control tick."""
+    name = starts[0][1]
+    for start, phase_name in starts:
+        if tick >= start:
+            name = phase_name
+        else:
+            break
+    return name
+
+
+def _fmt(value: float | None, width: int) -> str:
+    """Format an optional millimetre value for the telemetry table."""
+    return f"{'-':>{width}}" if value is None else f"{value:>{width}.1f}"
+
+
+def run_instrumented(env, probes, plan, seed: int, args) -> object:
+    """Run one episode with per-tick telemetry; returns the env episode result."""
     cfg = env.cfg
-    mj = env._mj
-    env.reset(seed=seed)
-    steps_per_tick = max(1, round(cfg.control_dt / env.model.opt.timestep))
-    steps = 0
-    cur_q = {s: np.array(env._home_q[s], dtype=float) for s in ("left", "right")}
-    nominal_z = float(env._cube_center_nominal[2])
-    show = tuple(args.phases.split(","))
+    steps_per_tick = max(1, round(cfg.control_dt / model_timestep(env)))
+    phase_starts = _phase_starts(plan, cfg.control_dt)
+    show = tuple(part for part in args.phases.split(",") if part)
     every = max(1, args.print_every)
-    print(holder.header())
-    print(f"couple eq solref={holder.eq_solref} solimp={holder.eq_solimp}")
+    state = {"step": 0, "tick": 0, "in_reset": True, "hold": 0, "streak": 0, "best": 0}
+    orig_step = env._mj.mj_step
+    orig_reset = env.reset
+    orig_check = env._phase_check
+    left, right = probes["left"], probes["right"]
 
-    def probe_for(name: str) -> GripperProbe:
-        return holder if name[0] in "ABCD" else receiver
+    def reset(seed_value=None):
+        state["in_reset"] = True
+        try:
+            return orig_reset(seed_value)
+        finally:
+            state["in_reset"] = False
+            state["step"] = 0
+            state["tick"] = 0
+            state["hold"] = 0
+            state["streak"] = 0
 
-    for ph in plan:
-        tgt_q: dict[str, np.ndarray] = {}
-        ik_res = {}
-        for side in ("left", "right"):
-            tgt = ph.side_cmds[side]
-            warm = np.array(env.data.qpos, dtype=float)
-            warm[env.iks[side].qpos_adr] = cur_q[side]
-            ok, q_sol, ep, er = env.iks[side].solve_with_seeds(
-                np.asarray(tgt.pos), np.asarray(tgt.quat), warm, env._seed_fallbacks(side, warm)
-            )
-            ik_res[side] = (1000.0 * float(ep), math.degrees(float(er)))
-            if not ok:
-                print(f"IK FAIL {side} in {ph.name} (ep={ik_res[side][0]:.1f}mm)")
-                return
-            tgt_q[side] = q_sol
-        tgt_z = 1000.0 * (ph.side_cmds["right"].pos[2] - nominal_z)
-        print(
-            f"-- {ph.name}: right tgt_z={tgt_z:.1f}mm "
-            f"ik_ep L/R = {ik_res['left'][0]:.1f}/{ik_res['right'][0]:.1f}mm "
-            f"er = {ik_res['left'][1]:.1f}/{ik_res['right'][1]:.1f}deg"
-        )
-        q0 = {s: cur_q[s].copy() for s in ("left", "right")}
-        n_ticks = max(1, round(ph.duration_s / cfg.control_dt))
-        for k in range(n_ticks):
-            t = (k + 1) / n_ticks
-            for side in ("left", "right"):
-                tgt = ph.side_cmds[side]
-                cur_q[side] = q0[side] + t * (tgt_q[side] - q0[side])
-                for j, name in enumerate(ik.ARM_JOINT_NAMES):
-                    env.data.ctrl[env._arm_act[(side, j)]] = float(cur_q[side][j])
-                env.data.ctrl[env._gripper_act[side]] = float(tgt.gripper_q)
-            for _ in range(steps_per_tick):
-                mj.mj_step(env.model, env.data)
-            steps += steps_per_tick
-            if ph.name.startswith(show) and (k % every == every - 1 or k == n_ticks - 1):
-                probe = probe_for(ph.name)
-                print(probe.row(probe.sample(env), ph.name, (k + 1) * cfg.control_dt))
-        fail = env._phase_check(ph, nominal_z)
-        if fail is not None:
-            probe = probe_for(ph.name)
-            print(f"PHASE CHECK FAIL: {ph.name} -> {fail}")
-            print(probe.row(probe.sample(env), ph.name + "!", 0.0))
+    def sampled_step(model, data, *a, **k):
+        orig_step(model, data, *a, **k)
+        if state["in_reset"]:
             return
-    print(f"episode finished, steps={steps}")
+        state["step"] += 1
+        if state["step"] % steps_per_tick:
+            return
+        state["tick"] += 1
+        tick = state["tick"]
+        phase = _phase_at(tick, phase_starts)
+        force = cfg.grip_contact_min_force
+        left_pads = env.pads_on_cube("left", force)
+        right_pads = env.pads_on_cube("right", force)
+        holding = left_pads >= 2 and right_pads >= 2
+        state["hold"] += int(holding)
+        state["streak"] = state["streak"] + 1 if holding else 0
+        state["best"] = max(state["best"], state["streak"])
+        if not any(phase.startswith(prefix) for prefix in show):
+            return
+        if tick % every:
+            return
+        samples = {side: probes[side].sample(env) for side in ("left", "right")}
+        gaps = hand_hand_gaps(env, left, right)
+        for side in ("left", "right"):
+            sample = samples[side]
+            pads = sample["pads"]
+            print(
+                f"{phase:>20} {tick * cfg.control_dt:>5.2f} {side:>5} "
+                f"{pads[0]['pen_mm']:>7.2f} {pads[0]['f']:>6.2f} "
+                f"{pads[1]['pen_mm']:>7.2f} {pads[1]['f']:>6.2f} "
+                f"{left_pads if side == 'left' else right_pads:>4d} "
+                f"{sample['act_f']:>6.2f} {state['hold']:>5d} {state['streak']:>6d} "
+                f"{_fmt(gaps['pad'], 7)} {_fmt(gaps['clamp'], 9)} {_fmt(gaps['link5'], 7)} "
+                f"{sample['jerr_mm']:>6.1f} {sample['jname']:>16} {sample['at_limit']:>4d} "
+                f"{sample['foreign']:>10}"
+            )
+
+    def checked(phase, nominal_z):
+        fail = orig_check(phase, nominal_z)
+        gaps = hand_hand_gaps(env, left, right)
+        pad_counts = {
+            side: env.pads_on_cube(side, cfg.grip_contact_min_force) for side in ("left", "right")
+        }
+        print(
+            f"== end {phase.name:>20}: check={phase.check or '-':>15} fail={fail!s:>24} "
+            f"pads L/R={pad_counts['left']}/{pad_counts['right']} "
+            f"hold={state['hold']} best_streak={state['best']} "
+            f"gap_pad={_fmt(gaps['pad'], 7)} gap_clamp={_fmt(gaps['clamp'], 9)} "
+            f"cube_z={1000.0 * float(env.cube_center()[2]):.1f}mm"
+        )
+        return fail
+
+    env.reset = reset
+    env._mj.mj_step = sampled_step
+    env._phase_check = checked
+    try:
+        result = env.run_episode(plan, seed=seed)
+    finally:
+        env.reset = orig_reset
+        env._mj.mj_step = orig_step
+        env._phase_check = orig_check
+    print(
+        f"telemetry joint_hold_ticks={state['hold']} (env counter={result.joint_hold_ticks}) "
+        f"best_streak={state['best']}"
+    )
+    return result
+
+
+def model_timestep(env) -> float:
+    """Physics timestep of the env model."""
+    return float(env.model.opt.timestep)
 
 
 def main() -> int:
+    """Diagnose the requested episodes; always returns the env inspection result."""
+    from callosum.experiments.bicube import oracle
+
     args = parse_args()
-    env = build_env(args)
-    holder = GripperProbe(env, "left")
-    receiver = GripperProbe(env, "right")
-    m = env.model
-    for nm in ("left_clamp_1_pad", "left_clamp_1_finger", "nY_nZ_pX_geom"):
-        gid = env._mj.mj_name2id(m, env._mj.mjtObj.mjOBJ_GEOM, nm)
-        if gid >= 0:
-            print(
-                f"friction {nm}: {np.asarray(m.geom_friction[gid])} "
-                f"solref={np.asarray(m.geom_solref[gid])}"
-            )
+    cfg = cfg_from_args(args)
+    header = (
+        f"{'phase':>20} {'t':>5} {'side':>5} {'pen1':>7} {'f1':>6} {'pen2':>7} {'f2':>6} "
+        f"{'pads':>4} {'act_f':>6} {'hold':>5} {'streak':>6} {'gap_pad':>7} {'gap_clamp':>9} "
+        f"{'gap_l5':>7} {'jerr':>6} {'joint':>16} {'lim':>4} {'contacts':>10}"
+    )
+    print(header)
+    print("-" * len(header))
     started = time.perf_counter()
-    for ep in range(args.episodes):
-        seed = args.seed0 + ep
-        pose = env.reset(seed=seed)
-        plan = oracle.build_e0_plan(pose, env.cfg)
-        print(f"\n=== episode {ep} seed {seed} yaw={math.degrees(pose.yaw_rad):.2f}deg ===")
-        run_instrumented(env, holder, receiver, plan, seed, args)
-    print(f"wall={time.perf_counter() - started:.1f}s")
+    with episode_env(cfg, "diag") as env:
+        probes = {"left": GripperProbe(env, "left"), "right": GripperProbe(env, "right")}
+        for ep in range(args.episodes):
+            seed = args.seed0 + ep
+            pose = env.reset(seed=seed)
+            plan = oracle.build_e0_plan(pose, cfg)
+            print(
+                f"\n=== episode {ep} seed {seed} yaw={math.degrees(pose.yaw_rad):.2f}deg " + "==="
+            )
+            result = run_instrumented(env, probes, plan, seed, args)
+            print(
+                f"result success={result.success} reason={result.reason!r} "
+                f"phase={result.phase} steps={result.steps} "
+                f"joint_hold_ticks={result.joint_hold_ticks} "
+                f"holder/receiver pads={result.holder_pads_final}/{result.receiver_pads_final} "
+                f"cube_z={1000.0 * float(result.cube_center[2]):.1f}mm "
+                f"violations={result.violations}"
+            )
+    print(f"\nwall={time.perf_counter() - started:.1f}s")
     return 0
 
 

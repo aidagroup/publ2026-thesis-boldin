@@ -28,6 +28,25 @@ ARM_JOINT_NAMES: tuple[str, ...] = (
 )
 
 
+def wrap_into_range(value: float, lo: float, hi: float) -> float | None:
+    """Return the equivalent angle ``value + 2*pi*k`` inside ``[lo, hi]``.
+
+    Revolute joints are periodic, but the URDF limits are a hard ``[lo, hi]``
+    window. The analytic seed derives joint angles from a planar model and may
+    legitimately overshoot by a multiple of 2*pi (e.g. q2 = 5.19 rad is the
+    same posture as q2 = -1.09 rad). Without this wrap the branch is discarded
+    as "out of limits" and the seed ladder loses the only good basin — measured
+    on the E0 side grasp (2026-12-13).
+    """
+    if not (hi - lo < 2.0 * math.pi):
+        raise ValueError(f"joint range [{lo}, {hi}] is not narrower than 2*pi")
+    for k in (-2, -1, 0, 1, 2):
+        candidate = value + 2.0 * math.pi * k
+        if lo <= candidate <= hi:
+            return candidate
+    return None
+
+
 def rotation_error(r_target: np.ndarray, r_current: np.ndarray) -> np.ndarray:
     """Rotation error vector (axis-angle) of ``r_target @ r_current.T`` (log3).
 
@@ -66,6 +85,8 @@ class ArmIK:
         step_limit: float = 0.3,
         tol_pos: float = 3e-3,
         tol_rot: float = 0.14,
+        pos_weight: float = 1.0,
+        rot_weight: float = 0.15,
     ) -> None:
         import mujoco  # lazy: callers are mujoco-gated
 
@@ -100,6 +121,12 @@ class ArmIK:
         self.step_limit = step_limit
         self.tol_pos = tol_pos
         self.tol_rot = tol_rot
+        # DLS objective weights: the side-grasp pose is a few mm outside the
+        # exact 6-D reachable set, and the closest pose with a small legal hand
+        # yaw is a valid grasp while the equal-weight optimum (a ~8 mm jaw-axis
+        # offset) is not. Position therefore outranks rotation.
+        self.pos_weight = pos_weight
+        self.rot_weight = rot_weight
         # base-frame geometry for the analytic seed: shoulder joint position and
         # the wrist-pitch joint offset along the forearm (from the model).
         self._seed_geom = self._extract_seed_geometry()
@@ -227,17 +254,38 @@ class ArmIK:
             # Absolute link direction = zero-pose offset + accumulated joint
             # angles: u = phi1 + q2, v = phi2 + q2 + q3, beta = phi3 + q2 + q3
             # + q4 — the elbow mapping must carry the zero-pose offsets.
-            q2 = u - geom["phi1"]
-            q3 = (v - u) + (geom["phi1"] - geom["phi2"])
-            q4 = beta - v + geom["phi2"]
-            candidates.append((q2, q3, q4))
-        best = max(candidates, key=lambda c: limit_margin(*c))
-        if limit_margin(*best) == float("-inf"):  # both branches clipped: take the closest
+            raw = (
+                u - geom["phi1"],
+                (v - u) + (geom["phi1"] - geom["phi2"]),
+                beta - v + geom["phi2"],
+            )
+            # Revolute joints are periodic: wrap each derived angle into its
+            # hard limit window before the feasibility check (without this the
+            # only feasible side-grasp branch is rejected as "out of limits").
+            wrapped = tuple(
+                wrap_into_range(value, lo, hi)
+                for value, (lo, hi) in zip(raw, self.jnt_range[1:4], strict=True)
+            )
+            if all(value is not None for value in wrapped):
+                candidates.append(tuple(float(value) for value in wrapped))
+        best = max(candidates, key=lambda c: limit_margin(*c)) if candidates else None
+        if best is None:  # both branches outside the limits: take the closest
+            clipped = []
+            for sign in (+1.0, -1.0):
+                u = alpha_w - sign * beta_wrist
+                v = u + sign * dq3_mag
+                clipped.append(
+                    (
+                        u - geom["phi1"],
+                        (v - u) + (geom["phi1"] - geom["phi2"]),
+                        beta - v + geom["phi2"],
+                    )
+                )
             best = min(
-                candidates,
+                clipped,
                 key=lambda c: float(
-                    np.sum(np.clip(np.abs(c) - self.jnt_range[1:4, 1], 0, None))
-                    + np.sum(np.clip(self.jnt_range[1:4, 0] - np.abs(c), 0, None))
+                    np.sum(np.clip(np.asarray(c) - self.jnt_range[1:4, 1], 0, None))
+                    + np.sum(np.clip(self.jnt_range[1:4, 0] - np.asarray(c), 0, None))
                 ),
             )
         q_arm = np.array([q1, *best, 0.0])
@@ -315,7 +363,11 @@ class ArmIK:
 
         Returns ``(converged, q_arm, pos_err, rot_err)`` where ``q_arm`` are
         the 5 solved joint angles (radians) and the errors are the residuals
-        at the final iterate. The step is accepted only when the combined
+        at the final iterate. The DLS objective weights the position error above
+        the rotation error (``pos_weight`` / ``rot_weight``): the E0 side-grasp
+        pose is a few mm outside the exact 6-D reachable set, and the closest
+        pose with a small legal hand yaw (~1.4 deg) is a valid grasp while the
+        equal-weight optimum is not. The step is accepted only when the weighted
         error decreases (backtracking line search), which keeps the descent
         monotone near the folded, near-singular postures this arm works in.
         """
@@ -346,15 +398,20 @@ class ArmIK:
                 break
             # strong damping while far (stability near singularities), light
             # damping once close (the lambda floor otherwise caps convergence)
-            lam2 = self.damping**2 if err_p + err_r > 0.05 else 0.015**2
+            err_now = self.pos_weight * err_p + self.rot_weight * err_r
+            lam2 = self.damping**2 if err_now > 0.05 else 0.015**2
             mujoco.mj_jacSite(self.model, self.data, self._jacp, self._jacr, self.site_id)
-            jac = np.vstack([self._jacp[:, self.dof_adr], self._jacr[:, self.dof_adr]])
-            err6 = np.concatenate([err_p_vec, err_r_vec])
+            jac = np.vstack(
+                [
+                    self.pos_weight * self._jacp[:, self.dof_adr],
+                    self.rot_weight * self._jacr[:, self.dof_adr],
+                ]
+            )
+            err6 = np.concatenate([self.pos_weight * err_p_vec, self.rot_weight * err_r_vec])
             dq_full = jac.T @ np.linalg.solve(jac @ jac.T + lam2 * identity6, err6)
             step = float(np.linalg.norm(dq_full))
             if step > self.step_limit:
                 dq_full *= self.step_limit / step
-            err_now = err_p + err_r
             improved = False
             for factor in backtracks:
                 q_cand = np.clip(q + factor * dq_full, self.jnt_range[:, 0], self.jnt_range[:, 1])
@@ -369,7 +426,7 @@ class ArmIK:
                         rotation_error(r_target, self.data.site_xmat[self.site_id].reshape(3, 3))
                     )
                 )
-                if cand_p + cand_r < err_now:
+                if self.pos_weight * cand_p + self.rot_weight * cand_r < err_now:
                     q = q_cand
                     err_p, err_r = cand_p, cand_r
                     improved = True

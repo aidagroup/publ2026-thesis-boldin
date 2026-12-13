@@ -1,4 +1,10 @@
-"""Structural tests of the committed two-arm scene MJCF (pure ElementTree)."""
+"""Structural tests of the committed two-arm scene MJCF (pure ElementTree).
+
+E0 v2 assembly: arms face each other along +-y and grip the same +-x face pair,
+the cube stands on a 90 mm riser at the arms' shoulder height, the render-only
+visual geoms live in group 2 (contype 0) and the collision geoms in group 3
+(hidden by MuJoCo's default `geomgroup=[1,1,1,0,0,0]`).
+"""
 
 import math
 import pathlib
@@ -6,6 +12,8 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+from callosum.experiments.bicube import logic
+from callosum.experiments.bicube.config import BiCubeConfig
 from callosum.experiments.bicube.scene_config import (
     CONT_CUBE,
     CONT_LEFT_ARM,
@@ -20,8 +28,18 @@ ASSETS = (
     pathlib.Path(__file__).resolve().parents[3] / "callosum" / "experiments" / "bicube" / "assets"
 )
 CFG = Scene2Config()
-from callosum.experiments.bicube import logic
 
+# One visual mesh geom per URDF link (render-only, group 2).
+VISUAL_LINKS = (
+    "base_link",
+    "link1_1",
+    "link2_1",
+    "link3_1",
+    "link4_1",
+    "link5_1",
+    "clamp_1",
+    "clamp_2",
+)
 CUBELET_NAMES = set(logic.cubelet_names())  # sorted-direction naming, e.g. nY_nZ_pX
 
 
@@ -42,27 +60,86 @@ def test_option_gravity_and_timestep(root) -> None:
     assert float(option.get("timestep", "")) == 0.002
     assert option.get("integrator") == "implicitfast"
     assert _floats(option.get("gravity")) == [0.0, 0.0, -9.81]  # E0 runs with gravity ON
+    assert float(option.get("impratio", "")) == CFG.solver_impratio
 
 
-def test_two_mounted_arms(root) -> None:
+def test_two_mounted_arms_face_each_other(root) -> None:
     world = root.find("worldbody")
     arms = {b.get("name"): b for b in world if b.get("name", "").endswith("base_link")}
     assert set(arms) == {"left_base_link", "right_base_link"}
-    # adjacent-faces layout: left on -y (azimuth 270), right on +x (azimuth 0)
+    # E0 v2 diametral layout: left on -y (azimuth 270), right on +y (azimuth 90)
     left = _floats(arms["left_base_link"].get("pos"))
     right = _floats(arms["right_base_link"].get("pos"))
-    cfg_dist = CFG.arm_dist
     assert left[0] == pytest.approx(0.0, abs=1e-9)
-    assert left[1] == pytest.approx(-cfg_dist)
-    assert right[0] == pytest.approx(cfg_dist)
-    assert right[1] == pytest.approx(0.0, abs=1e-9)
+    assert left[1] == pytest.approx(-CFG.arm_dist)
+    assert right[0] == pytest.approx(0.0, abs=1e-9)
+    assert right[1] == pytest.approx(CFG.arm_dist)
     assert left[2] == right[2] == pytest.approx(CFG.arm_base_z)
-    # mount yaw = azimuth - 90 deg: left faces +y (yaw pi), right faces -x
-    # (yaw -pi/2)
+    # mount yaw = azimuth - 90 deg: left faces +y (yaw pi), right faces -y (yaw 0)
     left_q = _floats(arms["left_base_link"].get("quat"))
     right_q = _floats(arms["right_base_link"].get("quat"))
     assert left_q == pytest.approx([math.cos(math.pi / 2), 0.0, 0.0, math.sin(math.pi / 2)])
-    assert right_q == pytest.approx([math.cos(-math.pi / 4), 0.0, 0.0, math.sin(-math.pi / 4)])
+    assert right_q == pytest.approx([1.0, 0.0, 0.0, 0.0])
+
+
+def test_stand_brings_the_cube_to_shoulder_height(root) -> None:
+    world = root.find("worldbody")
+    stand = world.find("geom[@name='stand']")
+    assert stand is not None
+    assert stand.get("type") == "box"
+    size = _floats(stand.get("size"))
+    pos = _floats(stand.get("pos"))
+    assert size[0] == pytest.approx(CFG.stand_half_xy)
+    assert size[1] == pytest.approx(CFG.stand_half_xy)
+    assert size[2] == pytest.approx(0.5 * CFG.stand_height)
+    assert pos == pytest.approx([0.0, 0.0, CFG.table_top_z + 0.5 * CFG.stand_height])
+    # top surface == the cube's bottom face height == stand_top_z
+    assert pos[2] + size[2] == pytest.approx(CFG.stand_top_z)
+    assert CFG.cube_center_z == pytest.approx(CFG.stand_top_z + BiCubeConfig().pitch)
+    # the stand is static world geometry that everything movable may touch
+    assert int(stand.get("contype")) == CONT_WORLD
+    arm_bits = CONT_LEFT_ARM | CONT_RIGHT_ARM | CONT_LEFT_FINGER | CONT_RIGHT_FINGER
+    assert int(stand.get("conaffinity")) == arm_bits | CONT_CUBE
+
+
+def test_visual_geoms_are_render_only(root) -> None:
+    """Full-resolution visual meshes: one per link per arm, group 2, no collision."""
+    visual_geoms = {
+        g.get("name"): g for g in root.iter("geom") if "_visual_" in (g.get("name") or "")
+    }
+    expected = {f"{side}_visual_{link}" for side in ("left", "right") for link in VISUAL_LINKS}
+    assert set(visual_geoms) == expected
+    for name, geom in visual_geoms.items():
+        assert geom.get("type") == "mesh", name
+        assert int(geom.get("group")) == 2, name  # visible: default geomgroup includes group 2
+        assert int(geom.get("contype")) == 0, name
+        assert int(geom.get("conaffinity")) == 0, name
+        mesh = geom.get("mesh", "")
+        assert mesh == f"visual_{name.split('_visual_', 1)[1]}", name
+
+
+def test_arm_collision_geoms_are_hidden_in_group_3(root) -> None:
+    """Every collidable arm geom is group 3 (hidden by the default geomgroup)."""
+    for geom in root.iter("geom"):
+        name = geom.get("name") or ""
+        if "_visual_" in name or not name.startswith(("left", "right")):
+            continue
+        assert int(geom.get("group")) == 3, name
+        assert int(geom.get("contype")) > 0, name
+
+
+def test_geom_inventory(root) -> None:
+    """Compiled ngeom == the XML geom count (stdlib counts the same elements)."""
+    assert len(list(root.iter("geom"))) == 48
+
+
+def test_committed_scene_is_reproducible_from_the_config() -> None:
+    """The committed asset equals a fresh rebuild from `Scene2Config()` defaults."""
+    pytest.importorskip("mujoco")
+    from callosum.experiments.bicube.e0_config import build_scene_xml_text
+
+    committed = (ASSETS / "scene2.xml").read_text()
+    assert build_scene_xml_text(Scene2Config()) == committed
 
 
 def test_both_arms_have_ee_sites_and_full_servos(root) -> None:
@@ -71,7 +148,7 @@ def test_both_arms_have_ee_sites_and_full_servos(root) -> None:
         assert wrist is not None
         site = wrist.find(f"site[@name='{side}_ee']")
         assert site is not None
-        for jn in (
+        for joint_name in (
             "base_link_to_link1",
             "link1_to_link2",
             "link2_to_link3",
@@ -79,11 +156,16 @@ def test_both_arms_have_ee_sites_and_full_servos(root) -> None:
             "link4_to_link5",
             "right_clamp",
         ):
-            act = root.find(f"actuator/position[@name='{side}_{jn}']")
-            assert act is not None, f"missing servo {side}_{jn}"
+            act = root.find(f"actuator/position[@name='{side}_{joint_name}']")
+            assert act is not None, f"missing servo {side}_{joint_name}"
             kp = float(act.get("kp"))
             lo, hi = _floats(act.get("forcerange"))
             assert kp > 0 and lo < 0 < hi
+        # the tuned E0 v2 servo gains are baked in
+        grip = root.find(f"actuator/position[@name='{side}_right_clamp']")
+        assert float(grip.get("kp")) == pytest.approx(CFG.gripper_kp)
+        arm = root.find(f"actuator/position[@name='{side}_base_link_to_link1']")
+        assert float(arm.get("kp")) == pytest.approx(CFG.arm_kp)
 
 
 def test_gripper_couple_equalities(root) -> None:
@@ -93,8 +175,7 @@ def test_gripper_couple_equalities(root) -> None:
         assert eq.get("joint1") == f"{side}_left_clamp"
         assert eq.get("joint2") == f"{side}_right_clamp"
         assert _floats(eq.get("polycoef"))[1] == -1.0  # left = -right
-        # stiff couple: the soft compiler default lets the slave jaw lag the
-        # master under squeeze load
+        # stiff couple: the soft compiler default lets the slave jaw lag under load
         assert _floats(eq.get("solref")) == _floats(str(CFG.couple_solref)[1:-1].replace(", ", " "))
 
 
@@ -115,9 +196,9 @@ def test_table_and_cube_bodies(root) -> None:
 def test_weld_count_and_strength(root) -> None:
     welds = root.findall("equality/weld")
     assert len(welds) == 16  # 8 root welds + 8 layer welds
-    for w in welds:
-        assert w.get("solref") is not None
-        assert _floats(w.get("solref")) == _floats(str(CFG.weld_solref)[1:-1].replace(", ", " "))
+    for weld in welds:
+        assert weld.get("solref") is not None
+        assert _floats(weld.get("solref")) == _floats(str(CFG.weld_solref)[1:-1].replace(", ", " "))
 
 
 def test_collision_map(root) -> None:
@@ -127,39 +208,34 @@ def test_collision_map(root) -> None:
     cubelet = next(iter(CUBELET_NAMES))
 
     def geom(name: str) -> ET.Element:
-        g = root.find(f".//geom[@name='{name}']")
-        assert g is not None, name
-        return g
+        found = root.find(f".//geom[@name='{name}']")
+        assert found is not None, name
+        return found
 
-    # fingers: own-arm pairs and cubelet pairs excluded, world + other arm + cube on
     pads = {}
     for side in ("left", "right"):
         for pad in ("clamp_1_pad", "clamp_2_pad"):
             pads[f"{side}_{pad}"] = geom(f"{side}_{pad}")
-    for name, g in pads.items():
+    for name, pad in pads.items():
         if name.startswith("left"):
-            assert int(g.get("contype")) == CONT_LEFT_FINGER
-            assert int(g.get("conaffinity")) == CONT_RIGHT_ARM | CONT_CUBE | CONT_WORLD
+            assert int(pad.get("contype")) == CONT_LEFT_FINGER
+            assert int(pad.get("conaffinity")) == CONT_RIGHT_ARM | CONT_CUBE | CONT_WORLD
         else:
-            assert int(g.get("contype")) == CONT_RIGHT_FINGER
-            assert int(g.get("conaffinity")) == CONT_LEFT_ARM | CONT_CUBE | CONT_WORLD
-    # arm structure
+            assert int(pad.get("contype")) == CONT_RIGHT_FINGER
+            assert int(pad.get("conaffinity")) == CONT_LEFT_ARM | CONT_CUBE | CONT_WORLD
     assert int(geom(struct_l).get("contype")) == CONT_LEFT_ARM
     assert int(geom(struct_r).get("contype")) == CONT_RIGHT_ARM
-    # cubelets: condim upgraded to 3, collide with arms/world but not each other
-    g = geom(logic.geom_name(cubelet))
-    assert int(g.get("contype")) == CONT_CUBE
-    assert int(g.get("condim")) == CFG.cubelet_condim
-    assert int(g.get("conaffinity")) == (
+    # cubelets: grasping condim, collide with arms/world but not with each other
+    cubelet_geom = geom(logic.geom_name(cubelet))
+    assert int(cubelet_geom.get("contype")) == CONT_CUBE
+    assert int(cubelet_geom.get("condim")) == CFG.cubelet_condim
+    assert int(cubelet_geom.get("conaffinity")) == (
         CONT_LEFT_ARM | CONT_RIGHT_ARM | CONT_LEFT_FINGER | CONT_RIGHT_FINGER | CONT_WORLD
     )
-    # sanity: cube-cube and same-arm pairs must be excluded by construction
-    assert CONT_CUBE & int(g.get("conaffinity")) == 0
+    assert CONT_CUBE & int(cubelet_geom.get("conaffinity")) == 0
     assert int(geom(struct_l).get("conaffinity")) & CONT_LEFT_ARM == 0
     assert int(geom(struct_r).get("conaffinity")) & CONT_RIGHT_ARM == 0
-    # table collides with everything movable
-    t = geom("table")
-    assert int(t.get("contype")) == CONT_WORLD
+    assert int(geom("table").get("contype")) == CONT_WORLD
 
 
 def test_meshdir_and_texture_dirs(root) -> None:
@@ -169,7 +245,19 @@ def test_meshdir_and_texture_dirs(root) -> None:
     assert compiler.get("texturedir") == "../../../assets/rubik2"
     base = ASSETS
     assert (base / compiler.get("meshdir") / "meshes" / "collision" / "base_link.stl").exists()
+    assert (base / compiler.get("meshdir") / "meshes" / "visual" / "link5_1.stl").exists()
     assert (base / compiler.get("texturedir") / "sticker.png").exists()
+
+
+def test_visual_mesh_assets_are_declared(root) -> None:
+    asset = root.find("asset")
+    meshes = {mesh.get("name") for mesh in asset.iter("mesh")}
+    for link in VISUAL_LINKS:
+        assert f"visual_{link}" in meshes
+    for mesh in asset.iter("mesh"):
+        if mesh.get("name", "").startswith("visual_"):
+            assert mesh.get("file") == f"meshes/visual/{mesh.get('name').split('_', 1)[1]}.stl"
+            assert mesh.get("scale") == "0.001 0.001 0.001"
 
 
 def test_actuator_inventory(root) -> None:
@@ -185,6 +273,7 @@ def test_actuator_inventory(root) -> None:
 def test_sites_of_both_arms_are_on_the_wrist(root) -> None:
     for side in ("left", "right"):
         site = root.find(f".//site[@name='{side}_ee']")
+        assert site is not None
         pos = _floats(site.get("pos"))
         # the pad-frame midpoint in link5 coordinates (hand built geometry)
         assert pos[0] == pytest.approx(0.000438, abs=1e-6)
@@ -192,27 +281,26 @@ def test_sites_of_both_arms_are_on_the_wrist(root) -> None:
 
 
 def test_all_clamp_geoms_are_finger_class(root) -> None:
-    """Every clamp-link collision geom is finger-classed with pad friction.
+    """Every clamp-link COLLISION geom is finger-classed with pad friction.
 
     Regression: a stale committed asset shipped extra mesh geoms of the clamp
     links classified as arm structure with default friction — they, not the
-    tuned pad boxes, were the geoms that actually touched the cube.
+    tuned pad boxes, were the geoms that actually touched the cube. The
+    render-only `*_visual_clamp_*` geoms (group 2, contype 0) are excluded.
     """
     count = 0
-    for g in root.iter("geom"):
-        name = g.get("name") or ""
-        if "clamp" not in name:
+    for geom in root.iter("geom"):
+        name = geom.get("name") or ""
+        if "clamp" not in name or "_visual_" in name:
             continue
-        side, _ = name.split("_", 1)
+        side = name.split("_", 1)[0]
         contype = CONT_LEFT_FINGER if side == "left" else CONT_RIGHT_FINGER
-        assert int(g.get("contype")) == contype, name
-        assert float(g.get("friction").split()[0]) == pytest.approx(CFG.finger_friction), name
-        # stiff finger-cubelet contact: MuJoCo averages solref across the
-        # pair, so soft finger geoms would collapse the squeeze press
-        assert _floats(g.get("solref")) == _floats(
+        assert int(geom.get("contype")) == contype, name
+        assert float(geom.get("friction").split()[0]) == pytest.approx(CFG.finger_friction), name
+        assert _floats(geom.get("solref")) == _floats(
             str(CFG.finger_solref)[1:-1].replace(", ", " ")
         ), name
-        assert _floats(g.get("solimp")) == _floats(
+        assert _floats(geom.get("solimp")) == _floats(
             str(CFG.finger_solimp)[1:-1].replace(", ", " ")
         ), name
         count += 1
