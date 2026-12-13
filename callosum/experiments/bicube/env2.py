@@ -457,9 +457,16 @@ class TwoArmCubeEnv:
         nominal_z = float(self._cube_center_nominal[2])
 
         for ph in plan:
-            if ph.check == oracle.CHECK_HOLDER_RELEASED:
-                # the holder is about to open deliberately: stop policing its grip
-                self._hold.latched["left"] = False
+            # A phase whose gripper target flips from closed to open is a
+            # deliberate release by that side (C1 for the holder, D2 for the
+            # receiver): stop policing that grip, otherwise the opening jaws
+            # would hard-fail as `grip_lost_<side>`.
+            open_q = 0.5 * (cfg.gripper_open_q + cfg.gripper_close_q)
+            for side in SIDES:
+                was_closed = prev_cmd[side].gripper_q <= open_q
+                now_open = ph.side_cmds[side].gripper_q > open_q
+                if was_closed and now_open:
+                    self._hold.latched[side] = False
             tgt_q: dict[str, np.ndarray] = {}
             for side in SIDES:
                 tgt = ph.side_cmds[side]
