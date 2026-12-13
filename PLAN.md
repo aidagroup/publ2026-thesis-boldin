@@ -131,7 +131,7 @@
   `callosum/experiments/bicube/e0_config.py`, `tests/experiments/bicube/{test_oracle,test_scene2_xml,test_env2,test_ik_helpers,test_e0_gate}.py`,
   ассеты `callosum/assets/so101_parallel_gripper/` (+README/NOTICE), `README.md`, `demo/README.md`.
 - **ИТОГ (под A40, 2026-12-13, E0 v3)**: гейт G2' пройден — **256/256 (rate 1.0000)** четырьмя батчами
-  по 64 (seeds 1–256), wall 236 с, sim 3942 с; JSON `runs/e0_gate/e0_gate_v3.json`. В каждом эпизоде:
+  по 64 (seeds 1–256), wall 235 с, sim 3942 с; JSON `runs/e0_gate/e0_gate_v3.json` (git 9117338). В каждом эпизоде:
   куб поднят держателем, обе руки одновременно держали его 0.97–1.37 с (порог 0.2 с), куб возвращён на
   стойку (z=168.5 мм), обе руки отпустили, дрейф сварки 0.02 мм. До этого: smoke 8/8, статическая проба
   joint-hold PASS, 106 passed/8 skipped. Демо перерендерено на EGL (4 камеры + подписи фаз).
