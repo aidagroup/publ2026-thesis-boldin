@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import hashlib
 import json
 import os
 import pathlib
@@ -31,6 +30,13 @@ import platform
 import subprocess
 import sys
 import time
+
+from callosum.experiments.bicube.gate import (
+    batch_line,
+    batch_spans,
+    config_fingerprint,
+    summarize,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
@@ -43,70 +49,8 @@ DEFAULT_OUT = REPO_ROOT / "runs" / "e0_gate" / "e0_gate.json"
 _RUN_STARTED = time.perf_counter()
 
 
-# -- pure gate math (unit-tested offline, no mujoco) ---------------------------
-
-
-def batch_spans(num_seeds: int, batch_size: int) -> list[tuple[int, int]]:
-    """Index ranges ``[start, stop)`` of the consecutive episode batches."""
-    if batch_size <= 0:
-        raise ValueError(f"batch_size must be positive, got {batch_size}")
-    return [
-        (start, min(start + batch_size, num_seeds)) for start in range(0, num_seeds, batch_size)
-    ]
-
-
-def success_rate(success: int, total: int) -> float:
-    """Success fraction of one batch/run (0.0 for an empty set)."""
-    return success / total if total else 0.0
-
-
-def passes_gate(success: int, total: int, gate: float) -> bool:
-    """The E0 gate: at least ``gate`` of the episodes succeeded (``>=``, not ``>``)."""
-    return total > 0 and success_rate(success, total) >= gate
-
-
-def batch_line(index: int, seed_start: int, seed_end: int, success: int, total: int) -> str:
-    """The per-batch progress line (``n/m`` successes, seed range inclusive)."""
-    return f"batch {index} seeds {seed_start}-{seed_end}: {success}/{total}"
-
-
-def summarize(rows: dict[int, dict], seeds: list[int], batch_size: int, gate: float) -> dict:
-    """Per-batch and total statistics for the expected ``seeds``.
-
-    ``rows`` maps seed -> episode row; missing seeds (a resumed, incomplete run)
-    are not counted in the totals, so a batch line always reflects the episodes
-    actually recorded for that seed range.
-    """
-    batches = []
-    for index, (start, stop) in enumerate(batch_spans(len(seeds), batch_size), start=1):
-        batch_seeds = [seed for seed in seeds[start:stop] if seed in rows]
-        success = sum(1 for seed in batch_seeds if rows[seed]["success"])
-        batches.append(
-            {
-                "batch": index,
-                "seed_start": seeds[start],
-                "seed_end": seeds[stop - 1],
-                "success": success,
-                "total": len(batch_seeds),
-                "rate": success_rate(success, len(batch_seeds)),
-            }
-        )
-    success = sum(1 for row in rows.values() if row["success"])
-    total = len(rows)
-    return {
-        "batches": batches,
-        "success": success,
-        "total": total,
-        "rate": success_rate(success, total),
-        "gate": gate,
-        "pass": passes_gate(success, total, gate),
-    }
-
-
-def config_fingerprint(cfg) -> str:
-    """Short stable hash of a `Scene2Config` (used to validate `--resume`)."""
-    payload = json.dumps(dataclasses.asdict(cfg), sort_keys=True, default=str)
-    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+# The batch/gate math and the `--resume` config fingerprint are shared with the E1
+# runner: see `callosum.experiments.bicube.gate`.
 
 
 # -- run plumbing --------------------------------------------------------------

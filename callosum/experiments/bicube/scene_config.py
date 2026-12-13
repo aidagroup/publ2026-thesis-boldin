@@ -73,6 +73,11 @@ class Scene2Config:
     # reachable. Centre z = table_top_z + stand_height.
     stand_half_xy: float = 0.032
     stand_height: float = 0.090
+    # The stand is part of the committed E0 asset. The E1 base scene drops it:
+    # the cube lies directly on the tabletop and the holder picks it up from
+    # there (see `table_cube_center_z`). Disabling it only removes the static
+    # `stand` geom, so with the default the generated MJCF is unchanged.
+    stand_enabled: bool = True
 
     # -- servo tuning (BAKED) --- the working E0 v1 values are now defaults ---
     # kp sized for gravity-load tracking: the extended arm carries ~3 N*m of
@@ -184,6 +189,13 @@ class Scene2Config:
     # residual + the cube hanging slightly off-centre after the lift); the jaws
     # stall at the force limit, so the visible penetration stays small.
     close_q_clearance: float = 0.009
+    # Per-hand closing depth used by the E1 primitives (same unit and law as
+    # `close_q_clearance`, see `close_q`). The defaults keep the E0 gate values;
+    # the E1 configuration softens both hands (the E1 grips only stabilise the
+    # cube / drive the light layer hinge, so a shallower squeeze keeps the cube
+    # from being pinched between the pads).
+    holder_close_depth: float = 0.009
+    rotator_close_depth: float = 0.009
     # Home = the grasp xy, this far above the grasp pose, same orientation (so
     # the arm never rotates its wrist); the descent and the retreat are vertical.
     home_lift_z: float = 0.090
@@ -227,7 +239,18 @@ class Scene2Config:
         The finger bodies ride behind the pads; the pads must press
         `clearance` into each face (force bounded by `gripper_forcerange`).
         """
-        return BiCubeConfig().pitch - self.close_q_clearance
+        return self.close_q(self.close_q_clearance)
+
+    def close_q(self, depth: float) -> float:
+        """Commanded `right_clamp` target for a jaw closure of ``depth`` metres.
+
+        ``depth`` is the commanded closing travel past the nominal jaw opening
+        at which the pad faces touch the cube faces (``pitch``); the servo
+        stalls at the gripper force limit, so the visible pad penetration is
+        much smaller than the command. ``depth == cfg.close_q_clearance`` is
+        the E0 gate squeeze.
+        """
+        return BiCubeConfig().pitch - depth
 
     @property
     def stand_top_z(self) -> float:
@@ -238,6 +261,16 @@ class Scene2Config:
     def cube_center_z(self) -> float:
         """Nominal cube centre height at reset (on the stand)."""
         return self.stand_top_z + BiCubeConfig().pitch
+
+    @property
+    def table_cube_center_z(self) -> float:
+        """Cube centre height when the cube lies directly on the tabletop.
+
+        The cube side equals ``2 * pitch`` and the cube rests on one of its
+        faces, so its centre sits ``pitch`` above the tabletop (E1 base scene:
+        no stand, the cube lies on the table, see `E1Config`).
+        """
+        return self.table_top_z + BiCubeConfig().pitch
 
     def azimuth_rad(self, side: str) -> float:
         """Approach azimuth of one arm in radians (see `left_azimuth_deg`)."""

@@ -582,22 +582,28 @@ def build_scene_xml(
     # Cube stand: a static box in the middle of the tabletop that brings the
     # cube centre to the arms' shoulder height (cfg.cube_center_z), so the
     # horizontal side grasp of E0 v2 is reachable. Same contact class as the
-    # table (world: arms, fingers and the cube touch it).
-    ET.SubElement(
-        world,
-        "geom",
-        {
-            "name": "stand",
-            "type": "box",
-            "size": _fmt_seq((cfg.stand_half_xy, cfg.stand_half_xy, cfg.stand_height / 2.0)),
-            "pos": f"0 0 {_fmt(cfg.table_top_z + cfg.stand_height / 2.0)}",
-            "rgba": _STAND_RGBA,
-            "contype": str(CONT_WORLD),
-            "conaffinity": str(
-                CONT_LEFT_ARM | CONT_RIGHT_ARM | CONT_LEFT_FINGER | CONT_RIGHT_FINGER | CONT_CUBE
-            ),
-        },
-    )
+    # table (world: arms, fingers and the cube touch it). The E1 base scene
+    # drops it (`stand_enabled=False`): the cube lies on the tabletop instead.
+    if cfg.stand_enabled:
+        ET.SubElement(
+            world,
+            "geom",
+            {
+                "name": "stand",
+                "type": "box",
+                "size": _fmt_seq((cfg.stand_half_xy, cfg.stand_half_xy, cfg.stand_height / 2.0)),
+                "pos": f"0 0 {_fmt(cfg.table_top_z + cfg.stand_height / 2.0)}",
+                "rgba": _STAND_RGBA,
+                "contype": str(CONT_WORLD),
+                "conaffinity": str(
+                    CONT_LEFT_ARM
+                    | CONT_RIGHT_ARM
+                    | CONT_LEFT_FINGER
+                    | CONT_RIGHT_FINGER
+                    | CONT_CUBE
+                ),
+            },
+        )
 
     # Arms: each base sits at its approach azimuth from the cube centre with
     # the mount yawed so the arm faces the centre (mount yaw = azimuth - 90
