@@ -1,8 +1,9 @@
 """Pure tests of the bicube combinatorial model (no mujoco).
 
 The model under test is `callosum.experiments.bicube.cube_logic`: the eight
-corner cubies of `assets/cube2_separate.xml`, the two physically available z
-layers as a move set (U/U'/D/D'), exact move algebra with corner orientations,
+corner cubies of `assets/cube2_separate.xml`, the full 12-move face algebra
+(U, U', D, D', R, R', L, L', F, F', B, B'; the U/D subgroup is the physically
+available z layers) with exact corner orientations,
 and the pose <-> state bridge used by the assembly executor.  The tests pin the
 home layout, the move tables (including the physical rigid-layer rotation they
 must reproduce), the orientation convention, and the tolerance behaviour of the
@@ -34,6 +35,8 @@ from callosum.experiments.bicube.cube_logic import (
 )
 
 ALL_MOVES: tuple[Move, ...] = tuple(Move)
+# The U/D subgroup (the physically available z layers) for the subgroup-only tests.
+UD_MOVES: tuple[Move, ...] = (Move.U, Move.U_PRIME, Move.D, Move.D_PRIME)
 HALF_PI = 0.5 * math.pi
 QZ_PLUS_90 = logic.quat_about_axis("z", HALF_PI)
 QZ_MINUS_90 = np.array([QZ_PLUS_90[0], -QZ_PLUS_90[1], -QZ_PLUS_90[2], -QZ_PLUS_90[3]])
@@ -67,13 +70,13 @@ def _random_state(rng: random.Random) -> State:
 
 
 def _orbit_states() -> list[State]:
-    """All states reachable from solved with the allowed moves (16 states)."""
+    """All states reachable from solved with the U/D moves (16 states)."""
     states = {SOLVED}
     frontier = [SOLVED]
     while frontier:
         following = []
         for state in frontier:
-            for move in ALL_MOVES:
+            for move in UD_MOVES:
                 successor = apply(state, move)
                 if successor not in states:
                     states.add(successor)
@@ -228,7 +231,7 @@ def test_reachable_group_is_16_states_without_twists() -> None:
     assert len(set(states)) == 16
     for state in states:
         assert state.ori == (0,) * 8
-        for move in ALL_MOVES:
+        for move in UD_MOVES:
             assert apply(state, move) in set(states)
     # The 16 states are exactly U^a D^b with a, b in 0..3.
     words = [apply_moves(SOLVED, [Move.U] * a + [Move.D] * b) for a in range(4) for b in range(4)]
@@ -250,7 +253,7 @@ def test_orientations_are_carried_not_twisted() -> None:
     rng = random.Random(2)
     for _ in range(20):
         state = _random_state(rng)
-        for move in ALL_MOVES:
+        for move in UD_MOVES:
             moved = apply(state, move)
             for slot in range(8):
                 cubie = state.perm[slot]
@@ -430,7 +433,7 @@ def test_move_matches_rigid_layer_rotation() -> None:
         frame = _random_quaternion(rng)
         for state in states:
             poses = cubie_poses(state, CENTRE, frame)
-            for move in ALL_MOVES:
+            for move in UD_MOVES:
                 moved = _rotate_layer_poses(
                     poses, CENTRE, frame, MOVE_QUAT[move], MOVE_LAYER_SIGN[move]
                 )

@@ -125,15 +125,21 @@ def _map_signs(matrix: _Matrix3, signs: tuple[int, int, int]) -> tuple[int, int,
 
 
 def _twist(signs: tuple[int, int, int]) -> _Matrix3:
-    """120-degree rotation cycling the three home faces of a corner.
+    """120-degree rotation about the corner's outward diagonal.
 
-    It fixes the corner diagonal and sends ``hx * e_x -> hy * e_y -> hz * e_z ->
-    hx * e_x``, which for a right-handed diagonal is a +120 degree turn about
-    ``(hx, hy, hz)`` and for a left-handed one the -120 degree turn; either way
-    it is one of the two non-trivial twists of the orientation convention.
+    The standard (Kociemba-like) corner-orientation convention uses the *same*
+    right-handed +120 degree turn about every corner's outward diagonal
+    ``(hx, hy, hz)``; then a face quarter turn changes a corner's orientation by
+    a slot-dependent amount that does not depend on the cubie, which keeps the
+    orientation coordinate closed under moves (the full solver relies on it).
     """
     hx, hy, hz = signs
-    return ((0, 0, hx * hz), (hy * hx, 0, 0), (0, hz * hy, 0))
+    cross = ((0, -hz, hy), (hz, 0, -hx), (-hy, hx, 0))
+    axis_outer = tuple((hx, hy, hz)[i] * (hx, hy, hz)[j] for i in range(3) for j in range(3))
+    return tuple(
+        tuple((-(1 if i == j else 0) + cross[i][j] + axis_outer[3 * i + j]) // 2 for j in range(3))
+        for i in range(3)
+    )
 
 
 def _canonical_basis(home: tuple[int, int, int], slot: tuple[int, int, int]) -> _Matrix3:
@@ -163,41 +169,73 @@ def _cubie_rotation(cubie: int, slot: int, orientation: int) -> _Matrix3:
 
 
 class Move(enum.StrEnum):
-    """A quarter turn of one of the two z layers (the physically available moves).
+    """A quarter turn of one face layer of the 2x2 cube (the full 12-move set).
 
-    Both layers turn about the cube-frame +z axis, exactly like the asset's
-    ``layer_hinge``: ``U`` is the +z layer turned +90 degrees, ``D`` the -z
-    layer turned +90 degrees (so ``D`` looks clockwise from above), and the
-    primed moves are their inverses.
+    Face letters name the layer and the primed moves are the inverses; every
+    layer quarter turn is +90 degrees about the *positive* cube-frame axis of
+    its face, so ``U``/``D`` turn the +z/-z layers about +z (the asset's
+    ``layer_hinge`` convention), ``R``/``L`` the +x/-x layers about +x and
+    ``F``/``B`` the +y/-y layers about +y. The physical assembly executor turns
+    the layers with the wrist-roll primitive, changing the cube presentation
+    between axes when a move needs a different face.
     """
 
     U = "U"
     U_PRIME = "U'"
     D = "D"
     D_PRIME = "D'"
+    R = "R"
+    R_PRIME = "R'"
+    L = "L"
+    L_PRIME = "L'"
+    F = "F"
+    F_PRIME = "F'"
+    B = "B"
+    B_PRIME = "B'"
 
 
-# TODO(review): Move -> hinge-command sign is the executor contract (both layers
-# turn +90 degrees about the cube-frame +z hinge); confirm it on the GPU pod when
-# the assembly executor first drives the real asset and negate here if needed.
-_MOVE_ROTATION: dict[Move, _Matrix3] = {
-    Move.U: _ROTATE_Z_PLUS_90,
-    Move.U_PRIME: _transpose(_ROTATE_Z_PLUS_90),
-    Move.D: _ROTATE_Z_PLUS_90,
-    Move.D_PRIME: _transpose(_ROTATE_Z_PLUS_90),
-}
-_MOVE_LAYER_SIGN: dict[Move, int] = {
-    Move.U: 1,
-    Move.U_PRIME: 1,
-    Move.D: -1,
-    Move.D_PRIME: -1,
+_ROTATE_X_PLUS_90: _Matrix3 = ((1, 0, 0), (0, 0, -1), (0, 1, 0))
+_ROTATE_Y_PLUS_90: _Matrix3 = ((0, 0, 1), (0, 1, 0), (-1, 0, 0))
+
+# (rotation about the positive face axis, face axis index, layer sign)
+_MOVE_SPEC: dict[Move, tuple[_Matrix3, int, int]] = {
+    Move.U: (_ROTATE_Z_PLUS_90, 2, 1),
+    Move.U_PRIME: (_transpose(_ROTATE_Z_PLUS_90), 2, 1),
+    Move.D: (_ROTATE_Z_PLUS_90, 2, -1),
+    Move.D_PRIME: (_transpose(_ROTATE_Z_PLUS_90), 2, -1),
+    Move.R: (_ROTATE_X_PLUS_90, 0, 1),
+    Move.R_PRIME: (_transpose(_ROTATE_X_PLUS_90), 0, 1),
+    Move.L: (_ROTATE_X_PLUS_90, 0, -1),
+    Move.L_PRIME: (_transpose(_ROTATE_X_PLUS_90), 0, -1),
+    Move.F: (_ROTATE_Y_PLUS_90, 1, 1),
+    Move.F_PRIME: (_transpose(_ROTATE_Y_PLUS_90), 1, 1),
+    Move.B: (_ROTATE_Y_PLUS_90, 1, -1),
+    Move.B_PRIME: (_transpose(_ROTATE_Y_PLUS_90), 1, -1),
 }
 _INVERSE_MOVE: dict[Move, Move] = {
     Move.U: Move.U_PRIME,
     Move.U_PRIME: Move.U,
     Move.D: Move.D_PRIME,
     Move.D_PRIME: Move.D,
+    Move.R: Move.R_PRIME,
+    Move.R_PRIME: Move.R,
+    Move.L: Move.L_PRIME,
+    Move.L_PRIME: Move.L,
+    Move.F: Move.F_PRIME,
+    Move.F_PRIME: Move.F,
+    Move.B: Move.B_PRIME,
+    Move.B_PRIME: Move.B,
 }
+
+
+def move_axis(move: Move | str) -> int:
+    """Cube-frame axis index (0=x, 1=y, 2=z) of the layer a move turns."""
+    return _MOVE_SPEC[_coerce_move(move)][1]
+
+
+def move_layer_sign(move: Move | str) -> int:
+    """Sign of the layer a move turns along :func:`move_axis`."""
+    return _MOVE_SPEC[_coerce_move(move)][2]
 
 
 @dataclass(frozen=True)
@@ -251,13 +289,12 @@ def _build_move_table(move: Move) -> _MoveTable:
     cubie's twist that remains after conjugating the rigid rotation with the
     canonical bases of the old and new slots.
     """
-    rotation = _MOVE_ROTATION[move]
-    layer = _MOVE_LAYER_SIGN[move]
+    rotation, axis, layer = _MOVE_SPEC[move]
     slot_perm = list(range(NUM_CUBIES))
     deltas = [[0] * NUM_CUBIES for _ in range(NUM_CUBIES)]
     for slot in range(NUM_CUBIES):
         slot_signs = SLOT_SIGNS[slot]
-        if slot_signs[2] != layer:
+        if slot_signs[axis] != layer:
             continue
         target_signs = _map_signs(rotation, slot_signs)
         target = _SIGN_TO_INDEX[target_signs]
