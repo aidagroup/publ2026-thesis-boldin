@@ -122,9 +122,11 @@ def test_visual_parts_have_distinct_colours(root) -> None:
         # 8 parts of one arm, 8 different shades
         assert len(set(colours.values())) == len(VISUAL_LINKS)
         # the clamp fingers are the bright accent: higher value than the links
-        assert max(_value(colours["clamp_1"])) > max(
-            _value(v) for k, v in colours.items() if not k.startswith("clamp")
+        clamp_brightness = max(_value(colours["clamp_1"]))
+        link_brightness = max(
+            max(_value(v)) for k, v in colours.items() if not k.startswith("clamp")
         )
+        assert clamp_brightness > link_brightness
         rgba_by_side[side] = colours
     # the same part of the two arms must have a different colour (green vs blue)
     for link in VISUAL_LINKS:
