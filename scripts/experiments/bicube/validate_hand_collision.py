@@ -15,6 +15,12 @@ physics stepping:
    (PLAN: ~68 mm, i.e. the hulls form a continuous barrier over the whole
    usable opening and leave only a narrow clear gap at the squeeze pose).
 
+Checks 1-3 measure the PLAN claim configuration (tilt 0, 20 mm TCP offset) --
+the design for which the numbers were quoted; the committed E0 v2 grasp uses a
+45 deg hand pitch and a 24 mm offset, whose values are printed for information
+(the claim itself -- the upstream hull fills the jaw opening, so the 2-box
+proxy is required -- is orientation-independent).
+
 The upstream meshes/URDF are read from a clone of
 <https://github.com/roboninecom/SO-ARM100-101-102-Parallel-Gripper> (by default
 `/tmp/so-arm-repo`, override with `--upstream`); the vendor-frame constants come
@@ -30,6 +36,7 @@ Run from the repo root:
 from __future__ import annotations
 
 import argparse
+import math
 import pathlib
 import struct
 import subprocess
@@ -47,6 +54,13 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 DEFAULT_UPSTREAM = pathlib.Path("/tmp/so-arm-repo")
 UPSTREAM_MESH_SUBDIR = pathlib.Path("simulation/so_arm_101_description/meshes/collision")
 UPSTREAM_URDF = pathlib.Path("simulation/so_arm_101_description/urdf/so_101.urdf.xacro")
+
+# The PLAN numbers were measured for the tilt-0 / 20 mm-offset hand that
+# motivated the collision proxy. The committed E0 v2 design now grasps at a
+# 45 deg hand pitch and a 24 mm TCP offset (see Scene2Config), so the claim
+# measurements below use the PLAN configuration explicitly and the current
+# design's values are printed for information only.
+PLAN_CFG = Scene2Config(grasp_tilt_rad=0.0, grasp_offset_y=0.020)
 
 # Printed claims of PLAN.md Step 2R (the values this script re-measures).
 CLAIM_HULL_CUBE_FRACTION = (0.030, 0.035)  # share of the 57 mm cube volume inside the hulls
@@ -194,8 +208,16 @@ def inside_fraction(
 class HandGeometry:
     """Clamp hulls + collision boxes placed in the EE site frame at a jaw opening."""
 
-    def __init__(self, cfg: Scene2Config, gripper: dict, collision_origins: dict, triangles: dict):
+    def __init__(
+        self,
+        cfg: Scene2Config,
+        gripper: dict,
+        collision_origins: dict,
+        triangles: dict,
+        tilt_rad: float = 0.0,
+    ):
         self.cfg = cfg
+        self.tilt_rad = tilt_rad
         self.site = np.asarray(EE_SITE_POS, dtype=float)
         self.joints = gripper["joints"]
         self.boxes = gripper["boxes"]
@@ -226,12 +248,25 @@ class HandGeometry:
         """Cube centre in the site frame: the TCP sits grasp_offset_y behind it."""
         return np.array([0.0, -self.cfg.grasp_offset_y, 0.0])
 
+    def cube_rotation(self) -> np.ndarray:
+        """Cube orientation in the site frame: the hand pitch is about the jaw (site x)."""
+        c, s = np.cos(self.tilt_rad), np.sin(self.tilt_rad)
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+    def cube_to_site(self, local: np.ndarray) -> np.ndarray:
+        """Cube-frame points -> site frame (rotate about the jaw axis, then translate)."""
+        return local @ self.cube_rotation().T + self.cube_center()
+
+    def site_to_cube(self, points: np.ndarray) -> np.ndarray:
+        """Site-frame points -> cube frame."""
+        return (points - self.cube_center()) @ self.cube_rotation()
+
     def cube_intersection_fraction(self, opening: float, grid: int) -> tuple[float, float, float]:
         """Share of the 57 mm cube volume inside hull 1 / hull 2 / their union."""
         half = BiCubeConfig().pitch
         axis = (np.arange(grid) + 0.5) / grid * 2.0 * half - half
         mesh = np.meshgrid(axis, axis, axis, indexing="ij")
-        points = np.stack([part.ravel() for part in mesh], axis=1) + self.cube_center()
+        points = self.cube_to_site(np.stack([part.ravel() for part in mesh], axis=1))
         masks = []
         for clamp in ("clamp_1", "clamp_2"):
             normals, offsets = self.hull_planes_at(clamp, opening)
@@ -244,7 +279,7 @@ class HandGeometry:
         half = BiCubeConfig().pitch
         worst = -np.inf
         for clamp in ("clamp_1", "clamp_2"):
-            vertices = self.hull_vertices(clamp, opening) - self.cube_center()
+            vertices = self.site_to_cube(self.hull_vertices(clamp, opening))
             delta = np.abs(vertices) - half  # box half-sizes: signed distance per axis
             outside = np.linalg.norm(np.maximum(delta, 0.0), axis=1)
             inside = np.minimum(delta.max(axis=1), 0.0)
@@ -355,15 +390,21 @@ def main() -> int:
 
     upstream = find_upstream(args.upstream)
     mesh_dir = upstream / UPSTREAM_MESH_SUBDIR
-    cfg = Scene2Config()
+    plan_cfg = PLAN_CFG  # the configuration the PLAN numbers were measured for
+    current_cfg = Scene2Config()  # the committed E0 v2 design (45 deg hand pitch)
     gripper = parse_vendored_gripper()
     collision_origins = parse_upstream_collision_origins(upstream)
     triangles = {
         "clamp_1": read_stl_triangles(mesh_dir / "clamp_1.stl"),
         "clamp_2": read_stl_triangles(mesh_dir / "clamp_2.stl"),
     }
-    geometry = HandGeometry(cfg, gripper, collision_origins, triangles)
-    squeeze = 2.0 * cfg.gripper_close_q  # jaw opening commanded by the E0 squeeze
+    geometry = HandGeometry(
+        plan_cfg, gripper, collision_origins, triangles, tilt_rad=plan_cfg.grasp_tilt_rad
+    )
+    current = HandGeometry(
+        current_cfg, gripper, collision_origins, triangles, tilt_rad=current_cfg.grasp_tilt_rad
+    )
+    squeeze = 2.0 * plan_cfg.gripper_close_q  # jaw opening commanded by the E0 squeeze
     geometric = 2.0 * BiCubeConfig().pitch  # opening at which the pads touch the cube
 
     print(f"upstream: {upstream} (HEAD {upstream_head(upstream)})")
@@ -371,7 +412,17 @@ def main() -> int:
     print(
         f"cube side: {2000.0 * BiCubeConfig().pitch:.1f} mm; E0 squeeze opening: {1000 * squeeze:.1f} mm"
     )
-    print(f"geometric grasp opening (pads on the cube faces): {1000 * geometric:.1f} mm\n")
+    print(f"geometric grasp opening (pads on the cube faces): {1000 * geometric:.1f} mm")
+    print(
+        "PLAN claim configuration: tilt "
+        f"{math.degrees(plan_cfg.grasp_tilt_rad):.0f} deg, TCP offset "
+        f"{1000 * plan_cfg.grasp_offset_y:.0f} mm"
+    )
+    print(
+        "current E0 v2 configuration (committed): tilt "
+        f"{math.degrees(current_cfg.grasp_tilt_rad):.0f} deg, TCP offset "
+        f"{1000 * current_cfg.grasp_offset_y:.0f} mm\n"
+    )
 
     failures = 0
 
@@ -385,6 +436,12 @@ def main() -> int:
         f"penetration {geometry.hull_cube_interference_mm(squeeze):.2f} mm"
     )
     print(f"   PLAN: {100 * low:.1f}-{100 * high:.1f}% of the cube volume -> {_status(ok)}")
+    current_fraction, _cur_1, _cur_2 = current.cube_intersection_fraction(squeeze, args.grid)
+    print(
+        f"   current E0 v2 design: {100 * current_fraction:.2f}% of the cube volume "
+        f"(the 45 deg hand tilt rotates the cube in the jaw and the offset moves the "
+        f"TCP to {1000 * current_cfg.grasp_offset_y:.0f} mm -> informational, not the PLAN claim)"
+    )
 
     overlap = geometry.box_overlap_volume_mm3(geometric)
     ok = overlap <= CLAIM_PROXY_OVERLAP_MM3
@@ -394,7 +451,7 @@ def main() -> int:
     squeeze_overlap = geometry.box_overlap_volume_mm3(squeeze)
     print(
         f"   (at the squeeze opening the pads are commanded "
-        f"{1000.0 * cfg.close_q_clearance:.1f} mm into the faces: {squeeze_overlap:.1f} mm^3 "
+        f"{1000.0 * plan_cfg.close_q_clearance:.1f} mm into the faces: {squeeze_overlap:.1f} mm^3 "
         f"- that is the intended press, resolved by contact)"
     )
 
@@ -405,7 +462,7 @@ def main() -> int:
 
         model_path = write_hull_model(geometry, triangles, mesh_dir)
         distance = geometry.hull_distance_function(mujoco, model_path)
-        opening = HandGeometry.first_touching_opening_mm(distance, 2.0 * cfg.gripper_open_q)
+        opening = HandGeometry.first_touching_opening_mm(distance, 2.0 * plan_cfg.gripper_open_q)
         interference = -1000.0 * distance(squeeze)  # positive = the hulls overlap
         ok_opening = abs(opening - CLAIM_HULL_HULL_OPENING_MM) <= 4.0
         ok_clearance = (
