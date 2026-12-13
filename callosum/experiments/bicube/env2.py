@@ -138,6 +138,13 @@ class EpisodeResult:
     joint_hold_ticks: int = 0
     holder_pads_final: int = 0
     receiver_pads_final: int = 0
+    # Unified-scene additions (defaulted: the E0 v3 result fields, smoke rows and
+    # gate JSON are unchanged; the E0-table primitive reports the cube rotation
+    # drift and the pad count of its receiver grip check)
+    cube_rotation_deg: float = 0.0
+    max_cube_rotation_deg: float = 0.0
+    receiver_grip_pads: int = 0
+    forbidden_contact: str | None = None
 
 
 class TwoArmCubeEnv:
@@ -293,6 +300,17 @@ class TwoArmCubeEnv:
                 )
             homes[side] = q
         return homes
+
+    def _home_targets(self, cube: oracle.CubePose) -> dict[str, oracle.ArmTarget]:
+        """Open-jaws parked pose of both arms at the start of the episode.
+
+        E0 parks each arm directly above its grasp: the EE target of
+        :func:`oracle.home_target` (same xy and orientation as the grasp, raised
+        by ``cfg.home_lift_z``). The E0-table primitive overrides this because its
+        receiver starts above the *airborne* cube and both homes are canonical
+        (independent of the reset jitter).
+        """
+        return {side: oracle.home_target(side, cube, self.cfg) for side in SIDES}
 
     # -- reset -----------------------------------------------------------------
 
@@ -482,6 +500,7 @@ class TwoArmCubeEnv:
         """
         cfg = self.cfg
         cube = self.reset(seed=seed)
+        homes = self._home_targets(cube)
         self._hold = _HoldState()
         steps_per_tick = max(1, round(cfg.control_dt / self.model.opt.timestep))
         steps = 0
@@ -505,9 +524,7 @@ class TwoArmCubeEnv:
         boundaries: list[dict[str, np.ndarray]] = [
             {side: np.array(self._home_q[side], dtype=float) for side in SIDES}
         ]
-        prev_cmd: dict[str, oracle.ArmTarget] = {
-            side: oracle.home_target(side, cube, cfg) for side in SIDES
-        }
+        prev_cmd: dict[str, oracle.ArmTarget] = dict(homes)
         phase_ticks: list[int] = []
         releases: list[tuple[str, ...]] = []
         gripper_targets: list[dict[str, float]] = []
@@ -550,9 +567,7 @@ class TwoArmCubeEnv:
         boundary_q = {side: [b[side] for b in boundaries] for side in SIDES}
 
         # ---- pass 2: execute the smooth trajectory ---------------------------
-        gripper_start = {
-            side: float(oracle.home_target(side, cube, cfg).gripper_q) for side in SIDES
-        }
+        gripper_start = {side: float(homes[side].gripper_q) for side in SIDES}
         gripper_cmd = dict(gripper_start)
         for i, ph in enumerate(plan):
             for side in releases[i]:  # deliberate release: stop policing the grip
@@ -593,9 +608,20 @@ class TwoArmCubeEnv:
             }
 
         # final gates
+        ok, violations = self._final_gates(nominal_z)
+        result.violations = violations
+        return self._finish(result, ok, "" if ok else "gates", plan[-1].name, steps)
+
+    def _final_gates(self, nominal_z: float) -> tuple[bool, list[str]]:
+        """E0 v3 final success gates (see `oracle.final_success`).
+
+        Extracted from :meth:`run_episode` so a primitive on the unified scene can
+        replace the end-of-episode contract without copying the executor.
+        """
+        cfg = self.cfg
         v, w = self.cubelet_speeds()
         force = cfg.grip_contact_min_force
-        ok, violations = oracle.final_success(
+        return oracle.final_success(
             holder_pads_touching_cube=self.pads_on_cube("left", force),
             receiver_pads_touching_cube=self.pads_on_cube("right", force),
             joint_hold_ticks=self._hold.joint_hold_ticks,
@@ -609,8 +635,6 @@ class TwoArmCubeEnv:
             weld_drift_mm=self.weld_drift_mm(),
             cfg=cfg,
         )
-        result.violations = violations
-        return self._finish(result, ok, "" if ok else "gates", plan[-1].name, steps)
 
     def _hard_fail(self, phase_name: str, steps: int, nominal_z: float) -> EpisodeResult | None:
         """Always-on failure conditions, checked every control tick."""
@@ -687,4 +711,5 @@ class TwoArmCubeEnv:
         result.joint_hold_ticks = self._hold.joint_hold_ticks
         result.holder_pads_final = self.pads_on_cube("left", force)
         result.receiver_pads_final = self.pads_on_cube("right", force)
+        result.forbidden_contact = self.forbidden_contact_pair()
         return result
