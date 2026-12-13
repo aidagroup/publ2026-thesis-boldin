@@ -87,7 +87,12 @@ class Scene2Config:
     joint_frictionloss: float = 0.05
     gripper_kp: float = 2000.0  # N/m on the right_clamp prismatic joint
     gripper_kv: float = 2.0
-    gripper_forcerange: tuple[float, float] = (-8.0, 8.0)  # bounds the squeeze
+    # Gripper force limits: the holder is firmer than the receiver so the
+    # receiver's closing cannot slide the cube out of the holder's clamp during
+    # the handover (measured on the smooth C1 trajectory: 10/8 x 9-12 mm close
+    # depth gives 64/64 on the pod; a symmetric 8/6 read back as grip_lost_left
+    # in ~5% of episodes).
+    gripper_forcerange: tuple[float, float] = (-12.0, 12.0)  # bounds the squeeze
     # The receiver's gripper is deliberately softer than the holder's. In the
     # joint hold both grippers press the same pm x faces; the second one to
     # close pushes the cube against the first's clamp, and at equal 8 N force
@@ -95,7 +100,7 @@ class Scene2Config:
     # loses contact (grip_lost_left in ~3% of episodes). At 6 N the shift stays
     # inside the contact band and both pads keep pressing. 6 N is still far
     # above the lift requirement (cube weight ~0.7 N, pad friction 3).
-    receiver_gripper_forcerange: tuple[float, float] = (-6.0, 6.0)
+    receiver_gripper_forcerange: tuple[float, float] = (-8.0, 8.0)
 
     # -- gripper geometry (BAKED; grasp width == cube side) -------------------
     gripper_open_q: float = 0.037  # fully open (URDF limit)
@@ -174,7 +179,11 @@ class Scene2Config:
     grasp_z_offset: float = 0.0
     # finger-clearance gap of the closing law: close_q = pitch - clearance
     # (the squeeze force is bounded by `gripper_forcerange`).
-    close_q_clearance: float = 0.006
+    # Commanded jaw-closing depth past the cube faces. A deeper close makes both
+    # pads seat even when the receiver's approach pose is a few mm off (IK
+    # residual + the cube hanging slightly off-centre after the lift); the jaws
+    # stall at the force limit, so the visible penetration stays small.
+    close_q_clearance: float = 0.009
     # Home = the grasp xy, this far above the grasp pose, same orientation (so
     # the arm never rotates its wrist); the descent and the retreat are vertical.
     home_lift_z: float = 0.090
