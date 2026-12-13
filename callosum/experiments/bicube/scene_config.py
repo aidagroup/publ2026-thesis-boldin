@@ -169,7 +169,11 @@ class Scene2Config:
     # the arm never rotates its wrist); the descent and the retreat are vertical.
     home_lift_z: float = 0.090
     descend_segments: int = 3
-    lift_height: float = 0.030
+    # E0 v3 handover: the holder lifts the cube by this much and the receiver
+    # takes it in the air at that height, then lowers it back onto the stand.
+    # 40 mm is comfortably reachable for both arms (static IK ~1.6 mm / 0.8 deg)
+    # and visibly clears the stand.
+    lift_height: float = 0.040
     lift_segments: int = 3
     cube_jitter_xy: float = 0.005  # reset jitter: +-5 mm xy
     cube_jitter_yaw_deg: float = 3.0  # reset jitter: +-3 deg yaw

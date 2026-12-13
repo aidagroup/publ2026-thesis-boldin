@@ -61,6 +61,10 @@ class _HoldState:
     lost_ticks: dict[str, int] = field(default_factory=lambda: {side: 0 for side in SIDES})
     # control ticks on which BOTH pad pairs pressed the cube hard enough
     joint_hold_ticks: int = 0
+    # the holder deliberately released the cube (set at CHECK_HOLDER_RELEASED);
+    # after that any renewed holder-cube contact hard-fails the episode
+    holder_released: bool = False
+    recontact_ticks: int = 0
 
 
 @dataclass
@@ -390,6 +394,9 @@ class TwoArmCubeEnv:
             if not self._hold.latched[side]:
                 continue
             self._hold.lost_ticks[side] = 0 if count >= 2 else self._hold.lost_ticks[side] + 1
+        if self._hold.holder_released:
+            touching = self.pads_on_cube("left", 0.0) > 0
+            self._hold.recontact_ticks = self._hold.recontact_ticks + 1 if touching else 0
 
     def _latch_phase_check(self, ph: oracle.Phase) -> None:
         """Latch the grips whose phase-end check just passed."""
@@ -400,6 +407,8 @@ class TwoArmCubeEnv:
         elif ph.check == oracle.CHECK_JOINT_HOLD:
             self._hold.latched["left"] = True
             self._hold.latched["right"] = True
+        elif ph.check == oracle.CHECK_HOLDER_RELEASED:
+            self._hold.holder_released = True
 
     # -- execution ---------------------------------------------------------------
 
@@ -497,11 +506,11 @@ class TwoArmCubeEnv:
         v, w = self.cubelet_speeds()
         force = cfg.grip_contact_min_force
         ok, violations = oracle.final_success(
-            pads_touching_cube=self.pads_on_cube("right", force),
             holder_pads_touching_cube=self.pads_on_cube("left", force),
+            receiver_pads_touching_cube=self.pads_on_cube("right", force),
             joint_hold_ticks=self._hold.joint_hold_ticks,
             cube_center=self.cube_center(),
-            grasp_center_z=nominal_z + cfg.lift_height,
+            nominal_center_z=nominal_z,
             cubelet_speed=v,
             cubelet_wspeed=w,
             finite=self.is_finite(),
@@ -532,6 +541,8 @@ class TwoArmCubeEnv:
         for side in SIDES:
             if self._hold.latched[side] and self._hold.lost_ticks[side] >= GRIP_LOST_GRACE_TICKS:
                 return self._finish(result, False, f"grip_lost_{side}", phase_name, steps)
+        if self._hold.holder_released and self._hold.recontact_ticks >= GRIP_LOST_GRACE_TICKS:
+            return self._finish(result, False, "holder_recontact", phase_name, steps)
         return None
 
     def _phase_check(self, ph: oracle.Phase, nominal_z: float) -> str | None:
@@ -551,17 +562,25 @@ class TwoArmCubeEnv:
                 or self._hold.joint_hold_ticks <= 0
             ):
                 return "joint_hold_failed"
+        elif ph.check == oracle.CHECK_HOLDER_LIFTED:
+            if (
+                self.cube_center()[2] < nominal_z + 0.5 * lift
+                or self.pads_on_cube("left") < 2
+            ):
+                return "holder_lift_failed"
         elif ph.check == oracle.CHECK_HOLDER_RELEASED:
             if (
                 self.pads_on_cube("left") > 0
                 or self.pads_on_cube("right") < 2
-                or self.cube_center()[2] < nominal_z - cfg.drop_z_margin
+                or self.cube_center()[2] < nominal_z + 0.5 * lift
             ):
                 return "holder_release_failed"
-        elif ph.check == oracle.CHECK_LIFTED and (
-            self.cube_center()[2] < nominal_z + 0.5 * lift or self.pads_on_cube("right") < 2
-        ):
-            return "lift_failed"
+        elif ph.check == oracle.CHECK_PLACED:
+            if (
+                abs(self.cube_center()[2] - nominal_z) > cfg.success_z_tol
+                or self.pads_on_cube("right") < 2
+            ):
+                return "place_failed"
         return None
 
     def _finish(
