@@ -374,7 +374,15 @@ def _transform_arm(
                     "kp": _fmt(cfg.gripper_kp if gripper else cfg.arm_kp),
                     "kv": _fmt(cfg.gripper_kv if gripper else cfg.arm_kv),
                     "forcerange": _fmt_seq(
-                        np.asarray(cfg.gripper_forcerange if gripper else cfg.arm_forcerange)
+                        np.asarray(
+                            (
+                                cfg.gripper_forcerange
+                                if side == "left"
+                                else cfg.receiver_gripper_forcerange
+                            )
+                            if gripper
+                            else cfg.arm_forcerange
+                        )
                     ),
                     "ctrlrange": joint.get("range", ""),
                 },

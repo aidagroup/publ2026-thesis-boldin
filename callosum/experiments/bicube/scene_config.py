@@ -88,6 +88,14 @@ class Scene2Config:
     gripper_kp: float = 2000.0  # N/m on the right_clamp prismatic joint
     gripper_kv: float = 2.0
     gripper_forcerange: tuple[float, float] = (-8.0, 8.0)  # bounds the squeeze
+    # The receiver's gripper is deliberately softer than the holder's. In the
+    # joint hold both grippers press the same pm x faces; the second one to
+    # close pushes the cube against the first's clamp, and at equal 8 N force
+    # limits the cube shifts ~2 mm, the holder's jaw yields and one of its pads
+    # loses contact (grip_lost_left in ~3% of episodes). At 6 N the shift stays
+    # inside the contact band and both pads keep pressing. 6 N is still far
+    # above the lift requirement (cube weight ~0.7 N, pad friction 3).
+    receiver_gripper_forcerange: tuple[float, float] = (-6.0, 6.0)
 
     # -- gripper geometry (BAKED; grasp width == cube side) -------------------
     gripper_open_q: float = 0.037  # fully open (URDF limit)

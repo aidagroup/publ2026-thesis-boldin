@@ -125,6 +125,13 @@ _OVERRIDES: tuple[tuple[str, str, float, type, str], ...] = (
         float,
         "finger-clearance gap of the closing law (mm; deeper = stronger squeeze)",
     ),
+    (
+        "receiver-gripper-force",
+        "receiver_gripper_forcerange",
+        1.0,
+        float,
+        "receiver gripper force limit (N, symmetric; baked into the scene MJCF)",
+    ),
     ("pad-friction", "finger_friction", 1.0, float, "slide friction of pads/fingers vs the cube"),
     ("gripper-kp", "gripper_kp", 1.0, float, "gripper servo stiffness (N/m)"),
     ("arm-kp", "arm_kp", 1.0, float, "arm servo stiffness (N*m/rad)"),
@@ -156,5 +163,7 @@ def cfg_from_args(args: argparse.Namespace) -> Scene2Config:
         value = getattr(args, flag.replace("-", "_"), None)
         if value is None:
             continue
+        if field == "receiver_gripper_forcerange":  # scalar N -> symmetric range
+            value = (-abs(float(value)), abs(float(value)))
         overrides[field] = value if scale == 1.0 else value * scale
     return e0_config(**overrides)

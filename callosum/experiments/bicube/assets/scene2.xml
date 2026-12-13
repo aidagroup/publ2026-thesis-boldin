@@ -212,7 +212,7 @@
     <position name="right_link2_to_link3" joint="right_link2_to_link3" kp="3000" kv="30" forcerange="-30 30" ctrlrange="0 3.31613" />
     <position name="right_link3_to_link4" joint="right_link3_to_link4" kp="3000" kv="30" forcerange="-30 30" ctrlrange="-1.65806 1.65806" />
     <position name="right_link4_to_link5" joint="right_link4_to_link5" kp="3000" kv="30" forcerange="-30 30" ctrlrange="-4.27606 1.5708" />
-    <position name="right_right_clamp" joint="right_right_clamp" kp="2000" kv="2" forcerange="-8 8" ctrlrange="0 0.037" />
+    <position name="right_right_clamp" joint="right_right_clamp" kp="2000" kv="2" forcerange="-6 6" ctrlrange="0 0.037" />
     <position name="layer_servo" joint="layer_hinge" kp="0.6" kv="0.02" forcerange="-0.3 0.3" ctrlrange="-1.57079633 1.57079633" />
   </actuator>
 </mujoco>

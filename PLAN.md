@@ -122,6 +122,12 @@
   `scripts/experiments/bicube/{build_scene2,probe_reach2,smoke_e0,diag_e0,render_e0_demo,run_e0_gate,validate_hand_collision}.py`,
   `callosum/experiments/bicube/e0_config.py`, `tests/experiments/bicube/{test_oracle,test_scene2_xml,test_env2,test_ik_helpers,test_e0_gate}.py`,
   ассеты `callosum/assets/so101_parallel_gripper/` (+README/NOTICE), `README.md`, `demo/README.md`.
+- **Физика совместного удержания (найдено на поде 2026-12-13)**: при равных пределах силы захватов
+  (±8 Н) вторая рука при смыкании сталкивает куб на ~2 мм, губка держателя уступает и одна накладка
+  теряет контакт (`grip_lost_left`, ~3 % эпизодов: 62/64 на 64 сидах). Приёмник сделан мягче
+  (`receiver_gripper_forcerange=±6 Н`, держатель ±8 Н): смещение куба остаётся внутри контактной
+  полосы, обе накладки держат; 6 Н с запасом хватает для подъёма (вес куба ~0.7 Н, трение 3).
+  Асимметрия запечена в `scene2.xml`; в `e0_config` есть флаг `--receiver-gripper-force`.
 - **Проверка**: локально ruff/format + чистые тесты; на поде — статическая проба joint-hold (`probe_reach2 --joint-hold`),
   `pytest tests/experiments/bicube`, `smoke_e0` (1–3 эпизода), гейт `run_e0_gate.py` 4×64 seeds 1–256 (≥0.99),
   рендер демо (EGL). Тюнинг физики (сжатие/трение/длительности) — по телеметрии `diag_e0` на поде.
