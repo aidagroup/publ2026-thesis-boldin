@@ -8,6 +8,7 @@ config:
 | File | Generator | Source of truth |
 |---|---|---|
 | `cube2_separate.xml` | `scripts/experiments/bicube/build_cube2.py` (default `--layout separate`) | `callosum/experiments/bicube/config.py` (`BiCubeConfig`) + `callosum/assets/rubik2/` |
+| `cube2_separate_3axis.xml` | `scripts/experiments/bicube/build_cube2.py --layout separate --layer-axes x y z` | same as above + `scene_config.LAYER_AXES_FULL` |
 | `cube2_halves.xml` | `scripts/experiments/bicube/build_cube2.py --layout halves` | same as above |
 | `scene2.xml` | `scripts/experiments/bicube/build_scene2.py` | `callosum/experiments/bicube/scene_config.py` (`Scene2Config`), `callosum/experiments/bicube/scene_xml.py`, vendored URDF `callosum/assets/so101_parallel_gripper/` |
 
@@ -15,8 +16,25 @@ From the repo root (the project `.venv` has mujoco 4.0.1):
 
 ```bash
 PYTHONPATH=. .venv/bin/python scripts/experiments/bicube/build_cube2.py
+PYTHONPATH=. .venv/bin/python scripts/experiments/bicube/build_cube2.py --layout separate --layer-axes x y z
 PYTHONPATH=. .venv/bin/python scripts/experiments/bicube/build_scene2.py
 ```
+
+`cube2_separate.xml` (default) is byte-identical to the generator output and
+stays the E0/E1/assembly mechanism: one `layer_frame` body with the
+`layer_hinge` about +z (range 0..90 deg) and eight switchable `layer_weld_*`
+equalities (inactive by default). `cube2_separate_3axis.xml` is the full
+3-axis variant used by the full 12-move solve: three frames
+(`layer_frame{,_x,_y}`), three hinges (axes +x/+y/+z, each range
+-90..+90 deg so a move and its inverse are one wrist roll each), three weld
+sets (`layer_weld_{x,y}_<cubie>` plus the historical `layer_weld_<cubie>` for
+z) and three weak position servos; the cube root, cubelet bodies and meshes are
+identical to the default asset. A full-axis run must set ALL THREE servo
+forceranges to 0 (the E1 executor only knows the historical `layer_servo`, see
+`scripts/experiments/bicube/smoke_layer_axes.py`), otherwise a servo drags its
+layer back to zero. `tests/experiments/bicube/test_layer_axes.py` pins both
+files to the generator output and the default scene asset to the committed
+`scene2.xml`.
 
 ## What `scene2.xml` bakes (E0 v2)
 

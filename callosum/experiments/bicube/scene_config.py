@@ -17,6 +17,13 @@ the cube at the shoulder height it solves to ~2 mm / ~1.4 deg.
 
 Fields marked "baked" are compiled into the committed `assets/scene2.xml`; any
 override needs `scripts/experiments/bicube/build_scene2.py` to regenerate it.
+
+`layer_axes` selects which per-axis layer-turn mechanisms the scene's cube
+fragment carries: the default `("z",)` embeds the committed z-only cube
+(`assets/cube2_separate.xml`) and keeps every gate unchanged, while
+`("x", "y", "z")` embeds the full 3-axis asset
+(`assets/cube2_separate_3axis.xml`, see `build_cube2.py --layer-axes`) needed to
+execute all 12 face moves of a 2x2 solve.
 """
 
 from __future__ import annotations
@@ -30,6 +37,57 @@ from callosum.experiments.bicube.config import BiCubeConfig
 # `right` is the receiver side (base at y = +d). Roles are fixed in E0; the
 # names stay geometric so later steps can swap roles without renaming.
 SIDES: tuple[str, str] = ("left", "right")
+
+# -- layer-turn mechanisms in the cube asset ---------------------------------
+# The cube asset ships one layer hinge per cube axis (a body with a hinge joint
+# plus a set of switchable welds that attach a four-cubie layer to that body).
+# Only the z mechanism is in the committed E0/E1/assembly scene
+# (`cube2_separate.xml`, hinge limited to [0, 90 deg]); the full 12-move 2x2
+# solve needs the x and y mechanisms too, so the generator also emits the
+# separate `cube2_separate_3axis.xml` whose three hinges all cover
+# [-90 deg, +90 deg] (a move and its inverse are each one physical wrist roll).
+# The choice below only selects the cube fragment source in
+# `scene_xml._extract_cube`, so the default keeps the committed E0 asset
+# byte-for-byte identical.
+LAYER_AXES_Z_ONLY: tuple[str, ...] = ("z",)
+LAYER_AXES_FULL: tuple[str, ...] = ("x", "y", "z")
+
+
+def _check_layer_axis(axis: str) -> str:
+    if axis not in LAYER_AXES_FULL:
+        raise ValueError(f"layer axis must be one of {LAYER_AXES_FULL}, got {axis!r}")
+    return axis
+
+
+def layer_frame_name(axis: str) -> str:
+    """Name of the body carrying one axis' layer hinge.
+
+    The z mechanism keeps its historical names (it is the committed E0/E1
+    asset and every env/oracle looks it up through ``logic``); the extra x/y
+    mechanisms are suffixed.
+    """
+    axis = _check_layer_axis(axis)
+    return "layer_frame" if axis == "z" else f"layer_frame_{axis}"
+
+
+def layer_hinge_name(axis: str) -> str:
+    """Name of one axis' layer hinge joint (see :func:`layer_frame_name`)."""
+    axis = _check_layer_axis(axis)
+    return "layer_hinge" if axis == "z" else f"layer_hinge_{axis}"
+
+
+def layer_servo_name(axis: str) -> str:
+    """Name of one axis' layer position servo (see :func:`layer_frame_name`)."""
+    axis = _check_layer_axis(axis)
+    return "layer_servo" if axis == "z" else f"layer_servo_{axis}"
+
+
+def layer_weld_name(axis: str, cubelet: str) -> str:
+    """Name of the (inactive by default) weld attaching ``cubelet`` to an axis' frame."""
+    axis = _check_layer_axis(axis)
+    prefix = "layer_weld" if axis == "z" else f"layer_weld_{axis}"
+    return f"{prefix}_{cubelet}"
+
 
 # Collision classes (contype/conaffinity bit masks). Each class owns exactly one
 # bit (contype); `conaffinity` lists the classes it may touch. Pairs absent from
@@ -78,6 +136,15 @@ class Scene2Config:
     # there (see `table_cube_center_z`). Disabling it only removes the static
     # `stand` geom, so with the default the generated MJCF is unchanged.
     stand_enabled: bool = True
+
+    # -- layer-turn mechanisms (selects the cube fragment) --------------------
+    # Which per-axis layer hinges the cube asset carries (see the module-level
+    # `LAYER_AXES_*`): `("z",)` is the committed z-only mechanism, `("x", "y",
+    # "z")` the full 3-axis asset of `cube2_separate_3axis.xml`. Everything else
+    # in the scene (arms, table, stand) is identical; a full-axis scene can
+    # therefore be built at runtime with `e0_config.temp_scene` (like the E1
+    # unified scene) without baking a second scene asset.
+    layer_axes: tuple[str, ...] = LAYER_AXES_Z_ONLY
 
     # -- servo tuning (BAKED) --- the working E0 v1 values are now defaults ---
     # kp sized for gravity-load tracking: the extended arm carries ~3 N*m of
@@ -231,6 +298,19 @@ class Scene2Config:
     # force for at least this many control ticks (20 ticks = 0.2 s).
     joint_hold_min_ticks: int = 20
     grip_contact_min_force: float = 0.5  # N per pad-cube contact
+
+    def __post_init__(self) -> None:
+        """Validate the layer-axis selection (only the two generated assets exist)."""
+        if tuple(self.layer_axes) not in (LAYER_AXES_Z_ONLY, LAYER_AXES_FULL):
+            raise ValueError(
+                f"layer_axes must be {LAYER_AXES_Z_ONLY} (committed z-only mechanism) or "
+                f"{LAYER_AXES_FULL} (full 3-axis asset), got {tuple(self.layer_axes)!r}"
+            )
+
+    @property
+    def full_layer_axes(self) -> bool:
+        """True when the scene must embed the full 3-axis layer mechanism."""
+        return tuple(self.layer_axes) == LAYER_AXES_FULL
 
     @property
     def gripper_close_q(self) -> float:
