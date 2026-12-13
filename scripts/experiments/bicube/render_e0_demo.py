@@ -81,8 +81,8 @@ MOMENTS: tuple[tuple[str, str], ...] = (
     ("D1_receiver_lower_3", "6 cube placed"),
     ("D3_settle", "7 done"),
 )
-SHEET_CAMS = ("side_left", "side_right", "top")
-ALL_CAMS = ("side_left", "side_right", "closeup", "top")
+SHEET_CAMS = ("side_left", "side_right", "high")
+ALL_CAMS = ("side_left", "side_right", "closeup", "high")
 
 
 def _save_png(image: np.ndarray, path: pathlib.Path, tile_width: int = 0) -> None:
@@ -109,12 +109,12 @@ def _camera(mujoco, model, azimuth: float, elevation: float, distance: float, lo
 
 
 def _cameras(mujoco, model) -> dict:
-    """Three-quarter side views, a close-up and a top view.
+    """Three-quarter side views, a close-up and a high front view.
 
     The arms face each other along +-y, so cameras on the +-x axes look straight
     down one arm's approach axis and the near arm occludes the grip. The open
-    quadrants are the diagonals (135/225 deg); the top view shows the hand-over
-    from above, where the two hands' contact bands are visible.
+    quadrants are the diagonals (135/225 deg); the high front view faces both hands
+    head on, where the transfer reads from the front.
     """
     lookat_z = E0_CFG.cube_center_z
     return {
@@ -127,7 +127,7 @@ def _cameras(mujoco, model) -> dict:
         "closeup": _camera(
             mujoco, model, azimuth=135.0, elevation=-6.0, distance=0.30, lookat_z=lookat_z
         ),
-        "top": _camera(
+        "high": _camera(
             mujoco, model, azimuth=180.0, elevation=-35.0, distance=0.80, lookat_z=lookat_z
         ),
     }
