@@ -90,10 +90,12 @@ def grasp_target(cube: CubePose, side: str, cfg: Scene2Config, z_offset: float =
 
     The TCP sits ``cfg.grasp_offset_y`` from the cube centre along the arm's
     approach direction, on the cube-centre height plus ``cfg.grasp_z_offset``
-    and ``z_offset``. The horizontal side grasp (``cfg.grasp_tilt_rad == 0``)
-    puts the jaws around the same pair of opposite (pm x) faces from both
-    sides; the two arms' contact bands are separated by ``2*grasp_offset_y``.
-    The jaws are open in the returned target.
+    and ``z_offset``. The side grasp (the hand pitched by
+    ``cfg.grasp_tilt_rad`` about the jaw axis, 45 deg at the gate config) puts
+    the jaws around the same pair of opposite (pm x) faces from both sides: the
+    pitch leaves the pad faces parallel to the cube faces and only moves the
+    arm pose off the elbow-fold reach boundary. The two arms' contact bands are
+    separated by ``2*grasp_offset_y``. The jaws are open in the returned target.
     """
     center = np.asarray(cube.center, dtype=float)
     pos = center + _base_dir(cube, side, cfg) * cfg.grasp_offset_y
