@@ -268,10 +268,10 @@ def run_instrumented(env, probes, plan, seed: int, args) -> object:
     orig_check = env._phase_check
     left, right = probes["left"], probes["right"]
 
-    def reset(seed_value=None):
+    def reset(seed=None):
         state["in_reset"] = True
         try:
-            return orig_reset(seed_value)
+            return orig_reset(seed)
         finally:
             state["in_reset"] = False
             state["step"] = 0
