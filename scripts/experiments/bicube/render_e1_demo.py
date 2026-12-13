@@ -92,7 +92,11 @@ def main() -> int:
                 pil = Image.fromarray(renderer.render().copy())
                 draw = ImageDraw.Draw(pil)
                 draw.rectangle((0, 0, 640, 34), fill=(0, 0, 0))
-                draw.text((10, 10), caps[min(frame["step"] // substeps, len(caps) - 1)], fill=(255, 255, 255))
+                draw.text(
+                    (10, 10),
+                    caps[min(frame["step"] // substeps, len(caps) - 1)],
+                    fill=(255, 255, 255),
+                )
                 pil.save(
                     args.out / f"{name}_{frame['step'] // (substeps * args.sample_every):04d}.png"
                 )
